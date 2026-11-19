@@ -1,0 +1,14 @@
+subscription:
+  url: "https://subscription.example.com/list"
+  refresh: 6h
+socks5:
+  listen: "127.0.0.1:1080"
+selection:
+  strategy: sticky
+  options:
+    ttl: 5m
+    probe:
+      interval: 60s
+      timeout: 5s
+      tcp_url: "https://www.gstatic.com/generate_204"
+      udp_dns: "1.1.1.1:53"

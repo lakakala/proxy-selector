@@ -1,0 +1,11 @@
+subscription:
+  url: "https://subscription.example.com/list"
+socks5:
+  listen: "127.0.0.1:1080"
+selection:
+  strategy: lowest_latency
+  options:
+    max_latency: 500ms
+    probe:
+      interval: 60s
+      timeout: 5s

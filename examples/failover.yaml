@@ -1,0 +1,11 @@
+subscription:
+  url: "https://subscription.example.com/list"
+socks5:
+  listen: "127.0.0.1:1080"
+selection:
+  strategy: failover
+  options:
+    failback_delay: 15s
+    probe:
+      interval: 30s
+      timeout: 5s
