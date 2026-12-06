@@ -112,6 +112,11 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	}
 }
 
+// HandleConn serves an already-accepted client connection through the SOCKS5 server.
+func (s *Server) HandleConn(ctx context.Context, conn net.Conn) error {
+	return s.handle(ctx, conn)
+}
+
 func (s *Server) handle(ctx context.Context, conn net.Conn) error {
 	if err := conn.SetDeadline(time.Now().Add(s.HandshakeTimeout)); err != nil {
 		return err

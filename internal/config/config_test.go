@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"proxy-selector/internal/httpproxy"
+	"proxy-selector/internal/mixed"
 	"proxy-selector/internal/socks5"
 	"proxy-selector/internal/subscription"
 	"proxy-selector/internal/tproxy"
+	"proxy-selector/internal/vmessinput"
 )
 
 func parseTestConfig(body []byte) (Config, error) {
@@ -251,6 +253,93 @@ input_groups:
 	}
 }
 
+func TestMixedAndVMessInputOptions(t *testing.T) {
+	cfg, err := parseTestConfig([]byte(`
+outputs: [{key: main, type: url, options: {url: https://example.test/nodes}}]
+input_groups:
+  - inputs:
+      - {type: mixed}
+      - type: mixed
+        options:
+          listen: '0.0.0.0:7891'
+          username: alice
+          password: secret
+          handshake_timeout: 15s
+          read_header_timeout: 5s
+          udp_idle_timeout: 1m
+      - type: vmess
+        options:
+          uuid: '00000000-0000-4000-8000-000000000001'
+      - type: vmess
+        options:
+          listen: '0.0.0.0:10087'
+          uuid: '00000000-0000-4000-8000-000000000002'
+          alter_id: 4
+          handshake_timeout: 20s
+          udp_idle_timeout: 90s
+    routers: [{type: all, output_key: main}]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := cfg.InputGroups[0].Inputs
+	if len(inputs) != 4 {
+		t.Fatalf("got %d inputs, want 4", len(inputs))
+	}
+	if inputs[0].Options != mixed.DefaultConfig() {
+		t.Fatalf("mixed defaults = %+v, want %+v", inputs[0].Options, mixed.DefaultConfig())
+	}
+	wantMixed := mixed.Config{
+		Listen:            "0.0.0.0:7891",
+		Username:          "alice",
+		Password:          "secret",
+		HandshakeTimeout:  15 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second,
+		UDPIdleTimeout:    time.Minute,
+	}
+	if inputs[1].Options != wantMixed {
+		t.Fatalf("mixed custom = %+v, want %+v", inputs[1].Options, wantMixed)
+	}
+	wantVMessDefault := vmessinput.DefaultConfig()
+	wantVMessDefault.UUID = "00000000-0000-4000-8000-000000000001"
+	if inputs[2].Options != wantVMessDefault {
+		t.Fatalf("vmess defaults = %+v, want %+v", inputs[2].Options, wantVMessDefault)
+	}
+	wantVMessCustom := vmessinput.Config{
+		Listen:           "0.0.0.0:10087",
+		UUID:             "00000000-0000-4000-8000-000000000002",
+		AlterID:          4,
+		HandshakeTimeout: 20 * time.Second,
+		UDPIdleTimeout:   90 * time.Second,
+	}
+	if inputs[3].Options != wantVMessCustom {
+		t.Fatalf("vmess custom = %+v, want %+v", inputs[3].Options, wantVMessCustom)
+	}
+
+	invalid := []struct {
+		raw  string
+		want string
+	}{
+		{"{type: mixed, options: {username: 'a:b', password: 'pw'}}", "colon"},
+		{"{type: mixed, options: {username: 'alice'}}", "password"},
+		{"{type: mixed, options: {read_header_timeout: 0s}}", "read_header_timeout"},
+		{"{type: mixed, options: {unknown_opt: true}}", "unknown_opt"},
+		{"{type: vmess}", "uuid"},
+		{"{type: vmess, options: {uuid: 'bad-uuid'}}", "uuid"},
+		{"{type: vmess, options: {uuid: '00000000-0000-4000-8000-000000000001', alter_id: -1}}", "alter_id"},
+		{"{type: vmess, options: {uuid: '00000000-0000-4000-8000-000000000001', tls: true}}", "tls"},
+		{"{type: vmess, options: {uuid: '00000000-0000-4000-8000-000000000001', transport: ws}}", "transport"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.raw, func(t *testing.T) {
+			_, err := parseTestConfig([]byte("outputs: [{type: direct}]\ninputs: [" + tc.raw + "]\n"))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Parse(%s) error = %v, want %q", tc.raw, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestStrategyOptions(t *testing.T) {
 	for name, option := range map[string]string{
 		"sticky":         "ttl: 3m",
@@ -279,7 +368,7 @@ func TestExampleConfigs(t *testing.T) {
 		"failover": {"failover"}, "outputs": {"sticky"}, "inputs": {"lowest_latency", "round_robin"},
 		"mihomo": {"lowest_latency", "failover"}, "detour_lowest_latency": {"lowest_latency"},
 		"speedtest": {"highest_bandwidth", "lowest_latency"},
-		"tproxy": nil, "detour": nil, "geodata": nil,
+		"tproxy": nil, "detour": nil, "geodata": nil, "mixed_vmess": nil,
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg, err := Load(filepath.Join("..", "..", "examples", name+".yaml"))

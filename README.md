@@ -1,6 +1,6 @@
 # proxy-selector
 
-`proxy-selector` 为 SOCKS5、HTTP 和 Linux TPROXY 请求匹配出口，再由出口策略筛选候选节点。支持 Shadowsocks、VLESS、SOCKS5 和 VMess 上游、多跳转发、直连、黑洞和虚拟输出。
+`proxy-selector` 为 SOCKS5、HTTP、Mixed（单端口 SOCKS5 + HTTP）、VMess 和 Linux TPROXY 请求匹配出口，再由出口策略筛选候选节点。支持 Shadowsocks、VLESS、SOCKS5 和 VMess 上游、多跳转发、直连、黑洞和虚拟输出。
 
 ## 运行
 
@@ -58,15 +58,17 @@ VMess 的 `server_name` 用于 TLS 校验，默认取服务器主机名。WebSoc
 
 ## 代理入口
 
-每个组需要非空的 `inputs` 和 `routers` 列表。`inputs` 中的每个条目用 `type` 选择协议，用 `options` 配置该入口。同组入口使用同一份路由规则。配置见 [多入口组示例](examples/inputs.yaml)。
+每个组需要非空的 `inputs` 和 `routers` 列表。`inputs` 中的每个条目用 `type` 选择协议，用 `options` 配置该入口。同组入口使用同一份路由规则。配置见 [多入口组示例](examples/inputs.yaml) · [Mixed 与 VMess 入口示例](examples/mixed_vmess.yaml)。
 
 | 类型 | 转发能力 | 专属参数 |
 | --- | --- | --- |
-| `socks5` | TCP CONNECT、UDP ASSOCIATE | `handshake_timeout` 默认 `30s`，`udp_idle_timeout` 默认 `2m` |
-| `http` | HTTP/1.1 正向代理，HTTPS 通过 CONNECT 隧道转发 | `read_header_timeout` 默认 `10s` |
+| `socks5` | TCP CONNECT、UDP ASSOCIATE | `listen` 默认 `127.0.0.1:1080`，`handshake_timeout` 默认 `30s`，`udp_idle_timeout` 默认 `2m` |
+| `http` | HTTP/1.1 正向代理，HTTPS 通过 CONNECT 隧道转发 | `listen` 默认 `127.0.0.1:8080`，`read_header_timeout` 默认 `10s` |
+| `mixed` | 单端口自动识别 SOCKS5（TCP CONNECT / UDP ASSOCIATE）与 HTTP/HTTPS CONNECT | `listen` 默认 `127.0.0.1:7890`，`handshake_timeout` 默认 `30s`，`read_header_timeout` 默认 `10s`，`udp_idle_timeout` 默认 `2m` |
+| `vmess` | 纯 TCP VMess 服务端（支持 TCP、UDP 及 Mux/XUDP，不含 WS 与 TLS） | `listen` 默认 `127.0.0.1:10086`，`uuid` 必填，`alter_id` 默认 `0`，`handshake_timeout` 默认 `30s`，`udp_idle_timeout` 默认 `2m` |
 | `tproxy` | Linux 透明 TCP 和 UDP | `network` 可选 `tcp` 或 `udp`，省略时同时监听。`udp_idle_timeout` 默认 `2m`。 |
 
-SOCKS5 和 HTTP 可以逐入口配置 `listen`、`username` 和 `password`。HTTP 使用代理 Basic 认证，SOCKS5 使用用户名密码协商。对其他机器开放这些入口时建议填写用户名和密码。
+SOCKS5、HTTP 和 Mixed 可以逐入口配置 `listen`、`username` 和 `password`。HTTP 使用代理 Basic 认证，SOCKS5 使用用户名密码协商，Mixed 共用同一组凭据（用户名不能包含 `:`，且用户名和密码均不超过 255 字节）。对其他机器开放这些入口时建议填写用户名和密码。
 
 ### Linux TPROXY
 

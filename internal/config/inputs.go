@@ -8,8 +8,10 @@ import (
 
 	"proxy-selector/internal/httpproxy"
 	"proxy-selector/internal/input"
+	"proxy-selector/internal/mixed"
 	"proxy-selector/internal/socks5"
 	"proxy-selector/internal/tproxy"
+	"proxy-selector/internal/vmessinput"
 )
 
 type legacySOCKS5 struct {
@@ -41,6 +43,10 @@ func (file *inputFile) UnmarshalYAML(decode func(any) error) error {
 		file.entry, err = decodeInput(decode, socks5.DefaultConfig())
 	case "http":
 		file.entry, err = decodeInput(decode, httpproxy.DefaultConfig())
+	case "mixed":
+		file.entry, err = decodeInput(decode, mixed.DefaultConfig())
+	case "vmess":
+		file.entry, err = decodeInput(decode, vmessinput.DefaultConfig())
 	case "tproxy":
 		file.entry, err = decodeInput(decode, tproxy.DefaultConfig())
 	default:
