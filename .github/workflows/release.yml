@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Vet and test
+        run: |
+          go vet -tags with_utls ./...
+          go test -tags with_utls -race -count=1 ./...
+
+      - name: Install nFPM
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build deb and rpm packages
+        env:
+          HOMEPAGE: https://github.com/${{ github.repository }}
+        run: ./packaging/package.sh "${GITHUB_REF_NAME}"
+
+      - name: Verify packages
+        run: |
+          set -euo pipefail
+
+          (cd dist && sha256sum -c SHA256SUMS)
+
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "$verify_dir"' EXIT
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+
+          for pkg in proxy-selector probe-server; do
+            amd64_debs=(dist/${pkg}_*_amd64.deb)
+            arm64_debs=(dist/${pkg}_*_arm64.deb)
+            amd64_rpms=(dist/${pkg}-*.x86_64.rpm)
+            arm64_rpms=(dist/${pkg}-*.aarch64.rpm)
+            test "${#amd64_debs[@]}" -eq 1
+            test "${#arm64_debs[@]}" -eq 1
+            test "${#amd64_rpms[@]}" -eq 1
+            test "${#arm64_rpms[@]}" -eq 1
+
+            for deb in "${amd64_debs[0]}" "${arm64_debs[0]}"; do
+              echo "==> Inspecting ${deb}"
+              dpkg-deb --info "$deb"
+              dpkg-deb --contents "$deb"
+            done
+
+            dpkg-deb -x "${amd64_debs[0]}" "${verify_dir}/${pkg}-amd64"
+            dpkg-deb -x "${arm64_debs[0]}" "${verify_dir}/${pkg}-arm64"
+            file "${verify_dir}/${pkg}-amd64/usr/bin/${pkg}" | tee /dev/stderr | grep -q 'x86-64'
+            file "${verify_dir}/${pkg}-amd64/usr/bin/${pkg}" | grep -q 'statically linked'
+            file "${verify_dir}/${pkg}-arm64/usr/bin/${pkg}" | tee /dev/stderr | grep -q 'ARM aarch64'
+            file "${verify_dir}/${pkg}-arm64/usr/bin/${pkg}" | grep -q 'statically linked'
+
+            for rpm_pkg in "${amd64_rpms[0]}" "${arm64_rpms[0]}"; do
+              echo "==> Inspecting ${rpm_pkg}"
+              rpm -qp --nosignature -i "$rpm_pkg"
+              rpm -qp --nosignature -l "$rpm_pkg"
+              rpm -qp --nosignature --scripts "$rpm_pkg"
+            done
+
+            test "$(rpm -qp --nosignature --qf '%{ARCH}\n' "${amd64_rpms[0]}")" = "x86_64"
+            test "$(rpm -qp --nosignature --qf '%{ARCH}\n' "${arm64_rpms[0]}")" = "aarch64"
+          done
+
+          echo "==> Smoke testing proxy-selector amd64 deb install and remove"
+          ps_deb=(dist/proxy-selector_*_amd64.deb)
+          sudo apt-get install -y "./${ps_deb[0]}"
+          test "$(/usr/bin/proxy-selector -version)" = "${GITHUB_REF_NAME#v}"
+          id proxy-selector
+          test "$(stat -c '%U:%G %a' /usr/bin/proxy-selector)" = "root:root 755"
+          test "$(stat -c '%U:%G %a' /usr/lib/systemd/system/proxy-selector.service)" = "root:root 644"
+          test "$(stat -c '%U:%G %a' /etc/proxy-selector)" = "root:proxy-selector 750"
+          test "$(stat -c '%U:%G %a' /etc/proxy-selector/config.yaml)" = "root:proxy-selector 640"
+          test "$(stat -c '%U:%G %a' /var/lib/proxy-selector)" = "proxy-selector:proxy-selector 750"
+          test -f /usr/share/doc/proxy-selector/examples/outputs.yaml
+          sudo apt-get remove -y proxy-selector
+          test -f /etc/proxy-selector/config.yaml
+
+          echo "==> Smoke testing probe-server amd64 deb install and remove"
+          probe_deb=(dist/probe-server_*_amd64.deb)
+          sudo apt-get install -y "./${probe_deb[0]}"
+          test "$(/usr/bin/probe-server -version)" = "${GITHUB_REF_NAME#v}"
+          id probe-server
+          test "$(stat -c '%U:%G %a' /usr/bin/probe-server)" = "root:root 755"
+          test "$(stat -c '%U:%G %a' /usr/lib/systemd/system/probe-server.service)" = "root:root 644"
+          test "$(stat -c '%U:%G %a' /etc/probe-server)" = "root:probe-server 750"
+          test "$(stat -c '%U:%G %a' /etc/probe-server/config.yaml)" = "root:probe-server 640"
+          test -f /usr/share/doc/probe-server/examples/probe-server.yaml
+          sudo apt-get remove -y probe-server
+          test -f /etc/probe-server/config.yaml
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/*.deb
+            dist/*.rpm
+            dist/SHA256SUMS

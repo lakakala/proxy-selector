@@ -1,0 +1,26 @@
+data: ./data
+
+outputs:
+  - {key: local, type: direct}
+  - {key: drop, type: blackhole}
+  - key: relay
+    type: socks5
+    options: {server: "192.0.2.10:1080"}
+  - key: exit
+    type: socks5
+    detour: relay
+    options: {server: "198.51.100.20:1080"}
+
+input_groups:
+  - inputs:
+      - {type: socks5}
+      - {type: http}
+    routers:
+      - type: domain
+        options: {domains: ["blocked.example"]}
+        output_key: drop
+      - type: cidr
+        options: {cidrs: ["192.168.0.0/16"], no_resolve: true}
+        output_key: local
+      - type: all
+        output_key: exit

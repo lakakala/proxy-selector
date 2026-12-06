@@ -1,0 +1,15 @@
+# probe-server 默认配置
+# 启用服务前请务必设置非空 token，然后执行:
+#   sudo systemctl enable --now probe-server
+
+listen: "0.0.0.0:9090"
+# 必填：请替换为高强度随机密钥，并与 proxy-selector 的 probe.options.token 保持一致
+token: ""
+
+max_conns: 128
+max_download_bytes: "64MiB"
+max_download_duration: 15s
+max_upload_bytes: "64MiB"
+max_upload_duration: 15s
+max_ping_count: 100
+idle_timeout: 15s

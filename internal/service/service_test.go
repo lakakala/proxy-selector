@@ -10,9 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
-	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,7 +29,26 @@ type feedResponse struct {
 	requests atomic.Int64
 }
 
-func TestSOCKS5RefreshAndExistingPaths(t *testing.T) {
+const legacyInput = `socks5:
+  listen: "127.0.0.1:0"
+  username: tester
+  password: secret
+`
+
+const mixedInputs = `inputs:
+  - type: socks5
+    options:
+      listen: "127.0.0.1:0"
+      username: tester
+      password: secret
+  - type: http
+    options:
+      listen: "127.0.0.1:0"
+      username: tester
+      password: http-secret
+`
+
+func TestSubscriptionRefreshPreservesExistingPaths(t *testing.T) {
 	ss := startShadowsocks(t)
 	vless := startVLESS(t)
 	dns := startUDP(t, true, true)
@@ -49,13 +67,20 @@ func TestSOCKS5RefreshAndExistingPaths(t *testing.T) {
 	}))
 	t.Cleanup(subscription.Close)
 
-	addr, active := startSelector(t, subscription.URL, dns.addr, "80ms")
+	addresses, active, stop := startSelector(t, subscription.URL, dns.addr, "80ms", mixedInputs)
+	addr, httpAddr := addresses[0].String(), addresses[1].String()
 	waitForRoute(t, active, strategy.TCP, "ss")
 	waitForRoute(t, active, strategy.UDP, "ss")
 
-	if _, code := negotiate(t, addr, "incorrect"); code != 1 {
-		t.Fatalf("bad password returned %d, want 1", code)
+	if _, code := negotiate(t, addr, "http-secret"); code != 1 {
+		t.Fatalf("HTTP password authenticated on SOCKS5 with code %d", code)
 	}
+	origin := startHTTPOrigin(t)
+	client := newHTTPClient(t, httpAddr, "http-secret", nil)
+	rejectSOCKSCredentialsOnHTTP(t, httpAddr, origin.URL)
+	exchangeHTTP(t, client, origin.URL, "before refresh")
+	waitForTCPDestination(t, ss, M.ParseSocksaddr(strings.TrimPrefix(origin.URL, "http://")))
+
 	tcp := connectThrough(t, addr, target)
 	exchangeTCP(t, tcp, "before refresh")
 	udpControl, udp, bound := associate(t, addr)
@@ -80,33 +105,76 @@ func TestSOCKS5RefreshAndExistingPaths(t *testing.T) {
 	_ = udpControl.Close()
 
 	exchangeTCP(t, connectThrough(t, addr, target), "vless TCP")
+	waitForTCPDestination(t, vless, target)
+	exchangeHTTP(t, client, origin.URL, "after refresh")
+	waitForTCPDestination(t, vless, M.ParseSocksaddr(strings.TrimPrefix(origin.URL, "http://")))
+	exchangeHTTPS(t, httpAddr)
+
 	control, vlessUDP, _ := associate(t, addr)
 	exchangeUDP(t, vlessUDP, echoUDP.addr, "vless XUDP")
 	_ = control.Close()
 	timeout := time.NewTimer(3 * time.Second)
 	defer timeout.Stop()
+waitForUDPClosure:
 	for {
 		select {
 		case dst := <-vless.udpClosed:
 			if dst == echoUDP.addr {
-				return
+				break waitForUDPClosure
 			}
 		case <-timeout.C:
 			t.Fatal("closing UDP ASSOCIATE control connection did not close the VLESS datagram path")
 		}
 	}
+
+	tunnel := connectHTTPWithEarlyData(t, httpAddr, target, "buffered tunnel data")
+	stop()
+	assertTunnelClosed(t, tunnel)
+	for _, address := range addresses {
+		if conn, err := net.DialTimeout("tcp", address.String(), time.Second); err == nil {
+			_ = conn.Close()
+			t.Fatalf("input %s still accepts connections after shutdown", address)
+		}
+	}
+}
+
+func TestSubscriptionCacheSupportsOfflineRestart(t *testing.T) {
+	relay, requests := recordingRelay(t, directFixtureRoute)
+	var invalid atomic.Bool
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if invalid.Load() {
+			// This entry parses successfully, but its cipher cannot build an outbound.
+			_, _ = io.WriteString(w, "ss://unknown-cipher:password@127.0.0.1:1")
+			return
+		}
+		_, _ = io.WriteString(w, "socks5://"+relay+"#cached")
+	}))
+	t.Cleanup(feed.Close)
+	cfg := parseConfig(t, fmt.Sprintf("outputs: [{type: url, options: {url: %q}}]\n", feed.URL)+legacyInput)
+	echo := listenTCP(t)
+	accept(t, echo, func(conn net.Conn) { _, _ = io.Copy(conn, conn) })
+	target := M.SocksaddrFromNet(echo.Addr()).Unwrap()
+
+	checkForwarding := func() {
+		t.Helper()
+		addresses, stop := runSelector(t, cfg)
+		exchangeTCP(t, connectThrough(t, addresses[0].String(), target), "cached subscription")
+		requireRelayRequest(t, requests, strategy.TCP, target)
+		stop()
+	}
+	checkForwarding()
+	invalid.Store(true)
+	checkForwarding()
+	feed.Close()
+	checkForwarding()
 }
 
 func TestProbeFailureAndRecoveryAreIndependent(t *testing.T) {
 	ss := startShadowsocks(t)
 	dns := startUDP(t, true, false)
-	path := filepath.Join(t.TempDir(), "nodes.txt")
 	encoded := base64.StdEncoding.EncodeToString([]byte(ss.link))
-	if err := os.WriteFile(path, []byte(encoded), 0600); err != nil {
-		t.Fatal(err)
-	}
-	source := (&url.URL{Scheme: "file", Path: path}).String()
-	_, active := startSelector(t, source, dns.addr, "6h")
+	source := serveTestSubscription(t, encoded).URL
+	_, active, _ := startSelector(t, source, dns.addr, "6h", legacyInput)
 	waitForRoute(t, active, strategy.TCP, "ss")
 	waitFor(t, "repeated UDP probe attempts", func() bool { return dns.count.Load() >= 2 })
 	if activeName(active, strategy.UDP) != "" {
@@ -121,48 +189,217 @@ func TestProbeFailureAndRecoveryAreIndependent(t *testing.T) {
 	}
 }
 
-func startSelector(t *testing.T, source string, dns M.Socksaddr, refresh string) (string, strategy.Strategy) {
+func serveTestSubscription(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func startSelector(t *testing.T, source string, dns M.Socksaddr, refresh, inputs string) ([]net.Addr, strategy.Strategy, func()) {
+	t.Helper()
+	output := fmt.Sprintf("outputs:\n  - type: url\n    options: {url: %q, refresh: %s}\n", source, refresh)
+	return startSelectorWithOutputs(t, output, dns, inputs)
+}
+
+func startSelectorWithOutputs(t *testing.T, outputs string, dns M.Socksaddr, inputs string) ([]net.Addr, strategy.Strategy, func()) {
 	t.Helper()
 	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(probe.Close)
 	text := fmt.Sprintf(`
-subscription:
-  url: %q
-  refresh: %s
-socks5:
-  username: tester
-  password: secret
-selection:
-  strategy: failover
-  options:
-    probe:
-      interval: 70ms
-      timeout: 200ms
-      tcp_url: %q
-      udp_dns: %q
-`, source, refresh, probe.URL, dns.String())
-	cfg, err := config.Parse([]byte(text))
+%s
+    selection:
+      strategy: failover
+      options:
+        probe:
+          type: http
+          interval: 70ms
+          timeout: 200ms
+          udp_dns: %q
+          options:
+            url: %q
+%s
+`, outputs, dns.String(), probe.URL, inputs)
+	cfg := parseConfig(t, text)
+	addresses, stop := runSelector(t, cfg)
+	return addresses, cfg.Outputs[0].Selection.Stage, stop
+}
+
+func runSelector(t *testing.T, cfg config.Config) ([]net.Addr, func()) {
+	t.Helper()
+	running, err := service.Listen(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener := listenTCP(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- service.Serve(ctx, listener, cfg) }()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Error(err)
+	go func() { done <- running.Serve(ctx) }()
+	var stopped sync.Once
+	stop := func() {
+		stopped.Do(func() {
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Error("selector did not exit after cancellation")
 			}
-		case <-time.After(3 * time.Second):
-			t.Error("selector did not exit after cancellation")
-		}
+		})
+	}
+	t.Cleanup(stop)
+	return running.Addrs(), stop
+}
+
+func TestInputBindFailureClosesPreviouslyBoundListener(t *testing.T) {
+	occupied := listenTCP(t)
+	available := listenTCP(t)
+	first := available.Addr().String()
+	if err := available.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := parseConfig(t, fmt.Sprintf(`
+outputs: [{key: feed, type: url, options: {url: https://example.test/feed}}]
+input_groups:
+  - inputs: [{type: socks5, options: {listen: %q}}]
+    routers: [{type: all, output_key: feed}]
+  - inputs: [{type: http, options: {listen: %q}}]
+    routers: [{type: all, output_key: feed}]
+`, first, occupied.Addr().String()))
+	if running, err := service.Listen(t.Context(), cfg); err == nil {
+		running.Close()
+		t.Fatal("listening succeeded with an occupied second input port")
+	} else if !strings.Contains(err.Error(), "listen http on "+occupied.Addr().String()) {
+		t.Fatalf("bind error did not identify the failed input: %v", err)
+	}
+	if listener, err := net.Listen("tcp", first); err != nil {
+		t.Fatalf("first listener was not released: %v", err)
+	} else {
+		_ = listener.Close()
+	}
+}
+
+func TestInputGroupsRouteTCPAndUDPThroughSelectedOutputs(t *testing.T) {
+	ss, vless := startShadowsocks(t), startVLESS(t)
+	dns := startUDP(t, true, true)
+	udp := startUDP(t, false, true)
+	tcp := listenTCP(t)
+	accept(t, tcp, func(conn net.Conn) { _, _ = io.Copy(conn, conn) })
+	specific, shared, blocked := startHTTPOrigin(t), startHTTPOrigin(t), startHTTPOrigin(t)
+	destination := func(origin *httptest.Server) M.Socksaddr {
+		return M.ParseSocksaddr(strings.TrimPrefix(origin.URL, "http://"))
+	}
+	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(probe.Close)
+	ssFeed := serveTestSubscription(t, ss.link)
+	vlessFeed := serveTestSubscription(t, vless.link)
+	emptyFeed := serveTestSubscription(t, "")
+	cfg := parseConfig(t, fmt.Sprintf(`
+outputs:
+  - key: ss
+    type: url
+    options: {url: %q}
+    selection:
+      strategy: failover
+      options: {probe: &probe {type: http, interval: 1h, timeout: 1s, udp_dns: %q, options: {url: %q}}}
+  - {key: vless, type: url, options: {url: %q}}
+  - {key: empty, type: url, options: {url: %q}}
+  - key: combined
+    type: virtual
+    options: {output_key: [ss, vless]}
+    selection: {strategy: round_robin, options: {probe: *probe}}
+input_groups:
+  - inputs:
+      - {type: socks5, options: {listen: '127.0.0.1:0', username: tester, password: secret}}
+      - {type: http, options: &http {listen: '127.0.0.1:0', username: tester, password: http-secret}}
+    routers:
+      - type: and
+        options:
+          conditions:
+            - {type: protocol, options: {protocols: [udp]}}
+            - {type: port, options: {ports: '%d'}}
+        output_key: vless
+      - {type: domain, options: {domains: [localhost]}, output_key: ss}
+      - {type: port, options: {ports: '%d'}, output_key: vless}
+      - {type: port, options: {ports: '%d'}, output_key: empty}
+      - {type: all, output_key: combined}
+  - inputs: [{type: http, options: *http}]
+    routers: [{type: port, options: {ports: '%d'}, output_key: combined}]
+`, ssFeed.URL, dns.addr.String(), probe.URL, vlessFeed.URL, emptyFeed.URL,
+		udp.addr.Port, destination(specific).Port, destination(blocked).Port, destination(shared).Port))
+	addresses, _ := runSelector(t, cfg)
+	waitForRoute(t, cfg.Outputs[0].Selection.Stage, strategy.TCP, "ss")
+	rotation := cfg.Outputs[3].Selection.Stage
+	waitFor(t, "virtual output to have two healthy nodes", func() bool {
+		return len(rotation.Select(strategy.Request{Protocol: strategy.TCP}).Candidates) == 2
 	})
-	return listener.Addr().String(), cfg.Strategy
+	socksAddr := addresses[0].String()
+	target := M.Socksaddr{Fqdn: "localhost", Port: uint16(tcp.Addr().(*net.TCPAddr).Port)}
+	exchangeTCP(t, connectThrough(t, socksAddr, target), "domain rule")
+	waitForTCPDestination(t, ss, target)
+	control, socket, _ := associate(t, socksAddr)
+	exchangeUDP(t, socket, udp.addr, "combined protocol and port rule")
+	_ = control.Close()
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+waitForUDP:
+	for {
+		select {
+		case target := <-vless.udpClosed:
+			if target == udp.addr {
+				break waitForUDP
+			}
+		case <-timer.C:
+			t.Fatal("combined UDP rule did not use VLESS")
+		}
+	}
+
+	firstClient := newHTTPClient(t, addresses[1].String(), "http-secret", nil)
+	secondClient := newHTTPClient(t, addresses[2].String(), "http-secret", nil)
+	exchangeHTTP(t, firstClient, specific.URL, "port rule")
+	waitForTCPDestination(t, vless, destination(specific))
+	exchangeHTTP(t, firstClient, shared.URL, "first group uses virtual output")
+	exchangeHTTP(t, secondClient, shared.URL, "second group uses same virtual output")
+	waitForTCPDestination(t, ss, destination(shared))
+	waitForTCPDestination(t, vless, destination(shared))
+
+	for _, client := range []*http.Client{firstClient, secondClient} {
+		response, err := client.Get(blocked.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected failure for empty output or unmatched route, got %s", response.Status)
+		}
+	}
+}
+
+func TestMultipleHTTPInputsBindIndependently(t *testing.T) {
+	cfg := parseConfig(t, `
+subscription: {url: https://example.test/feed}
+inputs:
+  - type: http
+    options: {listen: "127.0.0.1:0"}
+  - type: http
+    options: {listen: "127.0.0.1:0"}
+`)
+	running, err := service.Listen(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer running.Close()
+	addresses := running.Addrs()
+	if len(addresses) != 2 || addresses[0].String() == addresses[1].String() {
+		t.Fatalf("expected two distinct listeners, got %v", addresses)
+	}
 }
 
 func waitForRoute(t *testing.T, active strategy.Strategy, protocol strategy.Protocol, want string) {

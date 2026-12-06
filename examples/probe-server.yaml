@@ -1,0 +1,16 @@
+# probe-server 目标机测速服务端配置示例
+# 运行: ./probe-server -c examples/probe-server.yaml
+# 也可通过命令行覆盖任意项，例如: ./probe-server -c config.yaml -listen :9090
+
+listen: "0.0.0.0:9090"
+# 必填：与 proxy-selector 中 probe.options.token 保持一致（也可通过环境变量 PROBE_SERVER_TOKEN 传入）
+token: "replace-with-your-secret-token"
+
+# 并发连接与单次测速安全上限
+max_conns: 128
+max_download_bytes: "64MiB"
+max_download_duration: 15s
+max_upload_bytes: "64MiB"
+max_upload_duration: 15s
+max_ping_count: 100
+idle_timeout: 15s

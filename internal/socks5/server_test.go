@@ -6,23 +6,21 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
 
+	"proxy-selector/internal/forward"
 	"proxy-selector/internal/outbound"
+	"proxy-selector/internal/routing"
 	"proxy-selector/internal/strategy"
 )
 
-type fixedStrategy struct {
-	strategy.Strategy
-	selection strategy.Selection
-}
-
-func (s fixedStrategy) Select(strategy.Request) strategy.Selection {
-	return s.selection
+func testRouter(selected strategy.Selection) forward.Router {
+	return forward.Router{Select: func(routing.Request) (strategy.Selection, error) { return selected, nil }}
 }
 
 type tcpDialer struct {
@@ -40,7 +38,7 @@ func TestConnectRetriesInCandidateOrderBeforeReply(t *testing.T) {
 	defer peer.Close()
 	defer upstream.Close()
 	succeeded := make(chan strategy.Candidate, 1)
-	server := Server{Strategy: fixedStrategy{selection: strategy.Selection{
+	server := Server{Config: DefaultConfig(), Router: testRouter(strategy.Selection{
 		Candidates: []strategy.Candidate{
 			{Node: outbound.Node{Dialer: tcpDialer{dial: func() (net.Conn, error) {
 				tried = append(tried, 1)
@@ -52,7 +50,7 @@ func TestConnectRetriesInCandidateOrderBeforeReply(t *testing.T) {
 			}}}},
 		},
 		OnSuccess: func(node strategy.Candidate) { succeeded <- node },
-	}}}
+	})}
 
 	checkConnectReply(t, &server, replySuccess)
 	select {
@@ -66,7 +64,137 @@ func TestConnectRetriesInCandidateOrderBeforeReply(t *testing.T) {
 }
 
 func TestConnectReturnsFailureWithoutCandidates(t *testing.T) {
-	checkConnectReply(t, &Server{Strategy: fixedStrategy{}}, replyFailure)
+	server := &Server{Config: DefaultConfig(), Router: testRouter(strategy.Selection{})}
+	checkConnectReply(t, server, replyFailure)
+}
+
+func TestConnectSucceedsWhenDialExceedsHandshakeTimeout(t *testing.T) {
+	upstream, peer := net.Pipe()
+	defer peer.Close()
+	defer upstream.Close()
+	cfg := DefaultConfig()
+	cfg.HandshakeTimeout = 50 * time.Millisecond
+	server := Server{Config: cfg, Router: testRouter(strategy.Selection{
+		Candidates: []strategy.Candidate{{Node: outbound.Node{Dialer: tcpDialer{dial: func() (net.Conn, error) {
+			time.Sleep(120 * time.Millisecond)
+			return upstream, nil
+		}}}}},
+	})}
+	checkConnectReply(t, &server, replySuccess)
+}
+
+type udpDialer struct {
+	outbound.Dialer
+	dial func(context.Context, M.Socksaddr) (net.PacketConn, error)
+}
+
+func (d udpDialer) DialUDP(ctx context.Context, dst M.Socksaddr) (net.PacketConn, error) {
+	return d.dial(ctx, dst)
+}
+
+type echoPacketConn struct {
+	net.Conn
+	peer net.Addr
+}
+
+func (c echoPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, err := c.Read(p)
+	return n, c.peer, err
+}
+
+func (c echoPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return c.Write(p)
+}
+
+func TestUDPAssociationDoesNotBlockOtherDestinationsAndCapsPaths(t *testing.T) {
+	blocked := M.ParseSocksaddr("203.0.113.1:53")
+	other := M.ParseSocksaddr("203.0.113.2:53")
+	blockedEntered := make(chan struct{}, 1)
+
+	dialer := udpDialer{dial: func(ctx context.Context, dst M.Socksaddr) (net.PacketConn, error) {
+		if dst == blocked {
+			select {
+			case blockedEntered <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		client, peer := net.Pipe()
+		go func() {
+			defer peer.Close()
+			_, _ = io.Copy(peer, peer)
+		}()
+		return echoPacketConn{Conn: client, peer: dst}, nil
+	}}
+	relaySocket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = relaySocket.Close() })
+	clientSocket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = clientSocket.Close() })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	assoc := association{
+		socket:      relaySocket,
+		router:      testRouter(strategy.Selection{Candidates: []strategy.Candidate{{Node: outbound.Node{Dialer: dialer}}}}),
+		idleTimeout: time.Second,
+		pending:     make(map[M.Socksaddr]chan []byte),
+	}
+	t.Cleanup(func() {
+		cancel()
+		assoc.workers.Wait()
+	})
+	client := clientSocket.LocalAddr().(*net.UDPAddr).AddrPort()
+	assoc.dispatch(ctx, client, blocked, []byte("slow"))
+	select {
+	case <-blockedEntered:
+	case <-time.After(time.Second):
+		t.Fatal("blocked destination did not start dialing")
+	}
+	assoc.dispatch(ctx, client, other, []byte("fast"))
+	_ = clientSocket.SetReadDeadline(time.Now().Add(time.Second))
+	var raw [256]byte
+	n, err := clientSocket.Read(raw[:])
+	if err != nil {
+		t.Fatalf("slow OpenUDP blocked another UDP destination: %v", err)
+	}
+	gotDst, gotPayload, valid := decodeDatagram(raw[:n])
+	if !valid || gotDst != other || string(gotPayload) != "fast" {
+		t.Fatalf("UDP reply = (%v, %q, valid=%v), want (%v, %q)", gotDst, gotPayload, valid, other, "fast")
+	}
+
+	// Verify maxUDPPaths cap prevents unbounded path creation.
+	blockedRouter := testRouter(strategy.Selection{Candidates: []strategy.Candidate{{Node: outbound.Node{Dialer: udpDialer{
+		dial: func(ctx context.Context, _ M.Socksaddr) (net.PacketConn, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}}}}})
+	capCtx, capCancel := context.WithCancel(t.Context())
+	capped := association{
+		router:      blockedRouter,
+		idleTimeout: time.Second,
+		pending:     make(map[M.Socksaddr]chan []byte),
+	}
+	t.Cleanup(func() {
+		capCancel()
+		capped.workers.Wait()
+	})
+	for i := range maxUDPPaths + 10 {
+		dst := M.SocksaddrFrom(netip.MustParseAddr("203.0.113.10"), uint16(1000+i))
+		capped.dispatch(capCtx, client, dst, []byte("x"))
+	}
+	capped.mu.Lock()
+	count := len(capped.pending)
+	capped.mu.Unlock()
+	if count != maxUDPPaths {
+		t.Fatalf("pending UDP paths = %d, want cap %d", count, maxUDPPaths)
+	}
 }
 
 func checkConnectReply(t *testing.T, server *Server, expected byte) {

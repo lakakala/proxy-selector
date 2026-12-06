@@ -99,13 +99,17 @@ func Parse(lines []string) ([]Node, []error) {
 	return nodes, errs
 }
 
-// ParseURL parses a single ss:// or vless:// node URL.
+// ParseURL parses a single proxy share link.
 func ParseURL(raw string) (Node, error) {
 	switch {
 	case strings.HasPrefix(raw, "ss://"):
 		return parseShadowsocks(raw)
 	case strings.HasPrefix(raw, "vless://"):
 		return parseVLESS(raw)
+	case strings.HasPrefix(raw, "socks5://"):
+		return parseSOCKS5(raw)
+	case strings.HasPrefix(raw, "vmess://"):
+		return parseVMess(raw)
 	default:
 		scheme := raw
 		if i := strings.Index(raw, "://"); i >= 0 {
@@ -232,7 +236,7 @@ func splitHostPort(s string) (string, uint16, error) {
 	if err != nil || port == 0 {
 		return "", 0, fmt.Errorf("invalid port")
 	}
-	if host == "" || strings.ContainsAny(host, " /\t\r\n@") {
+	if host == "" || strings.ContainsAny(host, " /\t\r\n@?#\x00") {
 		return "", 0, fmt.Errorf("invalid host")
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {

@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 
@@ -15,17 +16,18 @@ import (
 )
 
 type vlessDialer struct {
-	endpoint  string
+	endpoint  M.Socksaddr
 	client    *vless.Client
 	tlsConfig tls.Config
+	reality   bool
 }
 
-func newVLESS(ctx context.Context, node subscription.Node) (Dialer, error) {
+func newVLESS(ctx context.Context, node subscription.Node) (*vlessDialer, error) {
 	client, err := vless.NewClient(node.UUID, node.Flow, logger.NOP())
 	if err != nil {
 		return nil, fmt.Errorf("outbound: vless %s: %w", node.Label(), err)
 	}
-	d := &vlessDialer{endpoint: node.Endpoint(), client: client}
+	d := &vlessDialer{endpoint: M.ParseSocksaddrHostPort(node.Host, node.Port), client: client}
 	switch node.Security {
 	case "":
 		if node.Flow != "" {
@@ -34,6 +36,7 @@ func newVLESS(ctx context.Context, node subscription.Node) (Dialer, error) {
 			return nil, fmt.Errorf("outbound: vless %s: flow %q requires TLS or REALITY", node.Label(), node.Flow)
 		}
 	case "reality":
+		d.reality = true
 		d.tlsConfig, err = tls.NewRealityClient(ctx, logger.NOP(), node.Host, realityOptions(node))
 		if err != nil {
 			return nil, fmt.Errorf("outbound: vless %s: reality client: %w", node.Label(), err)
@@ -81,18 +84,35 @@ func fingerprintOrDefault(fp string) string {
 	return fp
 }
 
-func (d *vlessDialer) DialTCP(ctx context.Context, dst M.Socksaddr) (net.Conn, error) {
-	return openStream(ctx, d.endpoint, func(raw net.Conn) (net.Conn, error) {
+func (d *vlessDialer) dialTCP(ctx context.Context, transport serverTransport, dst M.Socksaddr) (net.Conn, error) {
+	return openStream(ctx, transport, d.endpoint, func(raw net.Conn) (net.Conn, error) {
 		conn, err := d.handshake(ctx, raw)
 		if err != nil {
 			return nil, err
 		}
-		return d.client.DialConn(conn, dst)
+		stream, err := d.client.DialConn(conn, dst)
+		if err != nil {
+			return nil, err
+		}
+		if d.reality {
+			return noCloseWriteConn{Conn: stream}, nil
+		}
+		return stream, nil
 	})
 }
 
-func (d *vlessDialer) DialUDP(ctx context.Context, dst M.Socksaddr) (net.PacketConn, error) {
-	return openStream(ctx, d.endpoint, func(raw net.Conn) (net.PacketConn, error) {
+// sing-box's REALITY wrapper turns CloseWrite into a full Close; report
+// half-close as unsupported so RelayTCP drains any in-flight response.
+type noCloseWriteConn struct {
+	net.Conn
+}
+
+func (noCloseWriteConn) CloseWrite() error {
+	return errors.ErrUnsupported
+}
+
+func (d *vlessDialer) dialUDP(ctx context.Context, transport serverTransport, dst M.Socksaddr) (net.PacketConn, error) {
+	return openStream(ctx, transport, d.endpoint, func(raw net.Conn) (net.PacketConn, error) {
 		conn, err := d.handshake(ctx, raw)
 		if err != nil {
 			return nil, err

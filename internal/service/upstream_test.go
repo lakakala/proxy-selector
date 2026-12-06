@@ -20,12 +20,14 @@ import (
 )
 
 type upstreamFixture struct {
-	link      string
-	udpClosed chan M.Socksaddr
+	link           string
+	udpClosed      chan M.Socksaddr
+	tcpDestination chan M.Socksaddr
 }
 
 type upstreamHandler struct {
-	udpClosed chan M.Socksaddr
+	udpClosed      chan M.Socksaddr
+	tcpDestination chan M.Socksaddr
 }
 
 func startShadowsocks(t *testing.T) upstreamFixture {
@@ -37,7 +39,7 @@ func startShadowsocks(t *testing.T) upstreamFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = socket.Close() })
-	handler := upstreamHandler{}
+	handler := upstreamHandler{tcpDestination: make(chan M.Socksaddr, 64)}
 	const method, password = "aes-256-gcm", "test-password"
 	service, err := shadowaead.NewService(method, nil, password, 1, &handler)
 	if err != nil {
@@ -61,13 +63,16 @@ func startShadowsocks(t *testing.T) upstreamFixture {
 		}
 	}()
 	auth := base64.RawURLEncoding.EncodeToString([]byte(method + ":" + password))
-	return upstreamFixture{link: "ss://" + auth + "@" + listener.Addr().String() + "#ss"}
+	return upstreamFixture{
+		link:           "ss://" + auth + "@" + listener.Addr().String() + "#ss",
+		tcpDestination: handler.tcpDestination,
+	}
 }
 
 func startVLESS(t *testing.T) upstreamFixture {
 	t.Helper()
 	listener := listenTCP(t)
-	handler := upstreamHandler{udpClosed: make(chan M.Socksaddr, 32)}
+	handler := upstreamHandler{udpClosed: make(chan M.Socksaddr, 32), tcpDestination: make(chan M.Socksaddr, 64)}
 	service := vless.NewService[string](logger.NOP(), &handler)
 	const uuid = "00000000-0000-4000-8000-000000000001"
 	service.UpdateUsers([]string{"test"}, []string{uuid}, []string{""})
@@ -75,21 +80,31 @@ func startVLESS(t *testing.T) upstreamFixture {
 		_ = service.NewConnection(t.Context(), conn, M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap(), nil)
 	})
 	return upstreamFixture{
-		link:      "vless://" + uuid + "@" + listener.Addr().String() + "?type=tcp#vless",
-		udpClosed: handler.udpClosed,
+		link:           "vless://" + uuid + "@" + listener.Addr().String() + "?type=tcp#vless",
+		udpClosed:      handler.udpClosed,
+		tcpDestination: handler.tcpDestination,
 	}
 }
 
 func (*upstreamHandler) NewError(context.Context, error) {}
 
-func (*upstreamHandler) NewConnection(ctx context.Context, in net.Conn, metadata M.Metadata) error {
+func (h *upstreamHandler) NewConnection(ctx context.Context, in net.Conn, metadata M.Metadata) error {
+	h.observeTCP(metadata.Destination)
 	return relayTCP(ctx, in, metadata.Destination)
 }
 
-func (*upstreamHandler) NewConnectionEx(ctx context.Context, in net.Conn, _, dst M.Socksaddr, closeHandler N.CloseHandlerFunc) {
+func (h *upstreamHandler) NewConnectionEx(ctx context.Context, in net.Conn, _, dst M.Socksaddr, closeHandler N.CloseHandlerFunc) {
+	h.observeTCP(dst)
 	err := relayTCP(ctx, in, dst)
 	if closeHandler != nil {
 		closeHandler(err)
+	}
+}
+
+func (h *upstreamHandler) observeTCP(dst M.Socksaddr) {
+	select {
+	case h.tcpDestination <- dst:
+	default:
 	}
 }
 

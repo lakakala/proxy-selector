@@ -12,27 +12,24 @@ import (
 
 	M "github.com/sagernet/sing/common/metadata"
 
-	"proxy-selector/internal/outbound"
-	"proxy-selector/internal/strategy"
+	"proxy-selector/internal/forward"
 )
 
 const (
-	udpIdleTimeout = 2 * time.Minute
-	udpBufferSize  = 64 * 1024
+	maxUDPPaths           = 1024
+	maxQueuedUDPDatagrams = 8
+	udpBufferSize         = 64 * 1024
 )
 
-type udpPath struct {
-	conn net.PacketConn
-}
-
 type association struct {
-	socket   *net.UDPConn
-	clientIP netip.Addr
-	strategy strategy.Strategy
+	socket      *net.UDPConn
+	clientIP    netip.Addr
+	router      forward.Router
+	idleTimeout time.Duration
 
-	mu    sync.Mutex
-	paths map[M.Socksaddr]*udpPath
-	reads sync.WaitGroup
+	mu      sync.Mutex
+	pending map[M.Socksaddr]chan []byte
+	workers sync.WaitGroup
 }
 
 func (s *Server) handleUDP(ctx context.Context, control net.Conn) error {
@@ -71,16 +68,22 @@ func (s *Server) handleUDP(ctx context.Context, control net.Conn) error {
 	}()
 
 	assoc := association{
-		socket:   socket,
-		clientIP: remote.AddrPort().Addr().Unmap(),
-		strategy: s.Strategy,
-		paths:    make(map[M.Socksaddr]*udpPath),
+		socket:      socket,
+		clientIP:    remote.AddrPort().Addr().Unmap(),
+		router:      s.Router,
+		idleTimeout: s.UDPIdleTimeout,
+		pending:     make(map[M.Socksaddr]chan []byte),
 	}
 	return assoc.forward(ctx)
 }
 
 func (a *association) forward(ctx context.Context) error {
-	defer a.closePaths()
+	ctx, cancel := context.WithCancel(ctx)
+	defer func() {
+		cancel()
+		_ = a.socket.Close()
+		a.workers.Wait()
+	}()
 	var client netip.AddrPort
 	packet := make([]byte, udpBufferSize)
 	for {
@@ -100,7 +103,7 @@ func (a *association) forward(ctx context.Context) error {
 			continue
 		}
 		client = from
-		a.send(ctx, client, dst, payload)
+		a.dispatch(ctx, client, dst, payload)
 	}
 }
 
@@ -113,84 +116,98 @@ func decodeDatagram(packet []byte) (M.Socksaddr, []byte, bool) {
 	if err != nil || !dst.IsValid() || dst.Port == 0 {
 		return M.Socksaddr{}, nil, false
 	}
-	return dst, packet[len(packet)-read.Len():], true
+	return dst.Unwrap(), packet[len(packet)-read.Len():], true
 }
 
-func (a *association) send(ctx context.Context, client netip.AddrPort, dst M.Socksaddr, payload []byte) {
+func (a *association) dispatch(ctx context.Context, client netip.AddrPort, dst M.Socksaddr, payload []byte) {
 	a.mu.Lock()
-	path := a.paths[dst]
-	a.mu.Unlock()
-	if path != nil {
-		attempt, cancel := context.WithTimeout(ctx, attemptTimeout)
-		err := writeDatagram(attempt, path.conn, dst, payload)
-		cancel()
-		if err != nil {
-			a.remove(dst, path)
-		} else {
-			_ = path.conn.SetReadDeadline(time.Now().Add(udpIdleTimeout))
+	defer a.mu.Unlock()
+	queue := a.pending[dst]
+	if queue == nil {
+		if len(a.pending) >= maxUDPPaths {
+			return
 		}
-		return
+		queue = make(chan []byte, maxQueuedUDPDatagrams)
+		a.pending[dst] = queue
+		a.workers.Go(func() {
+			a.forwardPath(ctx, client, dst, queue)
+			a.mu.Lock()
+			delete(a.pending, dst)
+			a.mu.Unlock()
+		})
 	}
+	// Dispatch is the only sender. The receiver can only free queue slots.
+	if len(queue) < cap(queue) {
+		queue <- bytes.Clone(payload)
+	}
+}
 
-	selection := a.strategy.Select(strategy.Request{Protocol: strategy.UDP, Host: dst.AddrString()})
-	conn, err := tryNodes(ctx, selection, func(ctx context.Context, dialer outbound.Dialer) (net.PacketConn, error) {
-		conn, err := dialer.DialUDP(ctx, dst)
-		if err != nil {
-			return nil, err
-		}
-		if err := writeDatagram(ctx, conn, dst, payload); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		return conn, nil
-	})
+func (a *association) forwardPath(parent context.Context, client netip.AddrPort, dst M.Socksaddr, packets <-chan []byte) {
+	var first []byte
+	select {
+	case <-parent.Done():
+		return
+	case first = <-packets:
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	conn, err := a.router.OpenUDP(ctx, dst, first)
 	if err != nil {
 		// UDP ASSOCIATE has no per-datagram error response.
 		return
 	}
-	path = &udpPath{conn: conn}
-	if err := conn.SetReadDeadline(time.Now().Add(udpIdleTimeout)); err != nil {
-		_ = conn.Close()
-		return
-	}
-	a.mu.Lock()
-	a.paths[dst] = path
-	a.mu.Unlock()
-	a.reads.Go(func() { a.receive(client, dst, path) })
-}
-
-func writeDatagram(ctx context.Context, conn net.PacketConn, dst M.Socksaddr, payload []byte) error {
+	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	if deadline, ok := ctx.Deadline(); ok {
-		if err := conn.SetWriteDeadline(deadline); err != nil {
-			return err
-		}
+
+	var activity sync.Mutex
+	touch := func() error {
+		activity.Lock()
+		defer activity.Unlock()
+		return conn.SetReadDeadline(time.Now().Add(a.idleTimeout))
 	}
-	n, err := conn.WriteTo(payload, dst)
-	stop()
-	if err != nil {
-		return err
+	if err := touch(); err != nil {
+		return
 	}
-	if n != len(payload) {
-		return io.ErrShortWrite
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return conn.SetWriteDeadline(time.Time{})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.receive(client, conn, touch)
+		cancel()
+	}()
+	a.sendPackets(ctx, conn, dst, packets, touch)
+	cancel()
+	<-done
 }
 
-func (a *association) receive(client netip.AddrPort, dst M.Socksaddr, path *udpPath) {
-	defer a.remove(dst, path)
+func (a *association) sendPackets(ctx context.Context, conn net.PacketConn, dst M.Socksaddr, packets <-chan []byte, touch func() error) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case payload := <-packets:
+			if err := forward.SendUDP(ctx, conn, dst, payload); err != nil {
+				return
+			}
+			if err := touch(); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (a *association) receive(client netip.AddrPort, conn net.PacketConn, touch func() error) {
 	payload := make([]byte, udpBufferSize)
 	var reply bytes.Buffer
 	for {
-		n, from, err := path.conn.ReadFrom(payload)
+		n, from, err := conn.ReadFrom(payload)
 		if err != nil {
 			return
 		}
-		_ = path.conn.SetReadDeadline(time.Now().Add(udpIdleTimeout))
+		if err := touch(); err != nil {
+			return
+		}
 		source := M.SocksaddrFromNet(from).Unwrap()
 		reply.Reset()
 		reply.Write([]byte{0, 0, 0})
@@ -200,23 +217,4 @@ func (a *association) receive(client netip.AddrPort, dst M.Socksaddr, path *udpP
 		reply.Write(payload[:n])
 		_, _ = a.socket.WriteToUDPAddrPort(reply.Bytes(), client)
 	}
-}
-
-func (a *association) remove(dst M.Socksaddr, path *udpPath) {
-	a.mu.Lock()
-	if a.paths[dst] == path {
-		delete(a.paths, dst)
-	}
-	a.mu.Unlock()
-	_ = path.conn.Close()
-}
-
-func (a *association) closePaths() {
-	_ = a.socket.Close()
-	a.mu.Lock()
-	for _, path := range a.paths {
-		_ = path.conn.Close()
-	}
-	a.mu.Unlock()
-	a.reads.Wait()
 }

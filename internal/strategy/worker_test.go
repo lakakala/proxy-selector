@@ -66,10 +66,11 @@ func TestEachStrategyRunsItsConfiguredProbes(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			options := ProbeOptions{
-				Interval: 20 * time.Millisecond, Timeout: time.Second,
-				TCPURL: "http://probe.test:8080/health", UDPDNS: "127.0.0.1:15353",
-			}
+			options := DefaultProbeOptions()
+			options.Interval = 20 * time.Millisecond
+			options.Timeout = time.Second
+			options.HTTP.URL = "http://probe.test:8080/health"
+			options.UDPDNS = "127.0.0.1:15353"
 			active, err := build(options)
 			if err != nil {
 				t.Fatal(err)

@@ -178,3 +178,64 @@ func TestDecodePlaintextSubscription(t *testing.T) {
 		t.Fatalf("got %d lines, want 2: %v", len(lines), lines)
 	}
 }
+
+func TestSOCKS5ShareMatchesStructuredNode(t *testing.T) {
+	node, err := ParseURL("socks5://fixture:p%3Aa%2Bss@[2001:db8::1]:1080#socks%20node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct, err := (SOCKS5Options{
+		Server: "[2001:0db8::1]:1080", Username: "fixture", Password: "p:a+ss",
+	}).Node()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node.Name != "socks node" || node.Key() != direct.Key() {
+		t.Fatal("SOCKS5 link and structured settings did not produce the same node")
+	}
+}
+
+func TestVMessShareMatchesStructuredNode(t *testing.T) {
+	direct, err := (VMessOptions{
+		Server: "example.com:443", UUID: "00000000-0000-4000-8000-000000000001",
+		TLS: true, Transport: "ws", WSPath: "/wire?q=1", WSHost: "web.example.com",
+	}).Node()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, values := range []string{`"port":"443","aid":0`, `"port":443,"aid":"0"`} {
+		data := `{"v":"2","ps":"vmess","add":"EXAMPLE.com","id":"00000000-0000-4000-8000-000000000001",` +
+			`"net":"ws","host":"WEB.example.com","path":"/wire?q=1","tls":"tls",` + values + "}"
+		link := "vmess://" + base64.RawURLEncoding.EncodeToString([]byte(data))
+		node, err := ParseURL(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if node.Name != "vmess" || node.Key() != direct.Key() {
+			t.Fatal("VMess link and structured settings did not produce the same node")
+		}
+	}
+}
+
+func TestDecodeMixedProxySubscription(t *testing.T) {
+	vmess := `{"add":"vmess.example.com","port":1080,"id":"00000000-0000-4000-8000-000000000001"}`
+	unsupported := `{"add":"vmess.example.com","port":1080,"id":"00000000-0000-4000-8000-000000000001","net":"grpc"}`
+	body := strings.Join([]string{
+		"ss://aes-256-gcm:test@shadowsocks.example.com:1080",
+		fakeReality("192.0.2.4", "vless"),
+		"socks5://socks.example.com:1080",
+		"vmess://" + base64.StdEncoding.EncodeToString([]byte(vmess)),
+		"vmess://" + base64.StdEncoding.EncodeToString([]byte(unsupported)),
+	}, "\n")
+	for _, raw := range []string{body, base64.StdEncoding.EncodeToString([]byte(body))} {
+		nodes, failures := Parse(Decode([]byte(raw)))
+		if len(failures) != 1 || len(nodes) != 4 {
+			t.Fatalf("decoded %d nodes and %d invalid entries, want 4 and 1", len(nodes), len(failures))
+		}
+		for i, want := range []string{TypeShadowsocks, TypeVLESS, TypeSOCKS5, TypeVMess} {
+			if nodes[i].Type != want {
+				t.Fatalf("node %d has type %q, want %q", i, nodes[i].Type, want)
+			}
+		}
+	}
+}

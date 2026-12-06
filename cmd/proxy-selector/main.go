@@ -2,10 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
-	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -14,20 +15,37 @@ import (
 	"proxy-selector/internal/service"
 )
 
-func main() {
-	path := flag.String("c", "config.yaml", "YAML configuration file")
-	debug := flag.Bool("debug", false, "log individual probe results")
-	flag.Parse()
-	if *debug {
-		slog.SetLogLoggerLevel(slog.LevelDebug)
-	}
+var version = "dev"
 
+func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *path); err != nil {
+	if err := runCLI(ctx, os.Args[1:], os.Stdout, os.Stderr, run); err != nil {
 		slog.Error("proxy-selector stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer, runner func(context.Context, string) error) error {
+	fs := flag.NewFlagSet("proxy-selector", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	path := fs.String("c", "config.yaml", "YAML configuration file")
+	debug := fs.Bool("debug", false, "log individual probe results")
+	showVersion := fs.Bool("version", false, "print version and exit")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if *showVersion {
+		_, err := fmt.Fprintln(stdout, version)
+		return err
+	}
+	if *debug {
+		slog.SetLogLoggerLevel(slog.LevelDebug)
+	}
+	return runner(ctx, *path)
 }
 
 func run(ctx context.Context, path string) error {
@@ -35,9 +53,9 @@ func run(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.SOCKS5.Listen)
+	running, err := service.Listen(ctx, cfg)
 	if err != nil {
-		return fmt.Errorf("listen on %s: %w", cfg.SOCKS5.Listen, err)
+		return err
 	}
-	return service.Serve(ctx, listener, cfg)
+	return running.Serve(ctx)
 }

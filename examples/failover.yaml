@@ -1,11 +1,16 @@
-subscription:
-  url: "https://subscription.example.com/list"
-socks5:
-  listen: "127.0.0.1:1080"
-selection:
-  strategy: failover
-  options:
-    failback_delay: 15s
-    probe:
-      interval: 30s
-      timeout: 5s
+data: ./data
+
+outputs:
+  - key: main
+    type: url
+    options: {url: "https://subscription.example.com/list"}
+    selection:
+      strategy: failover
+      options:
+        failback_delay: 15s
+        probe:
+          interval: 30s
+          timeout: 5s
+input_groups:
+  - inputs: [{type: socks5, options: {listen: "127.0.0.1:1080"}}]
+    routers: [{type: all, output_key: main}]

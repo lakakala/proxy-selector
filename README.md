@@ -1,48 +1,291 @@
 # proxy-selector
 
-`proxy-selector` 定时加载代理订阅，为 TCP 和 UDP 独立测量节点的可用性和延迟，并通过 SOCKS5 转发应用流量。支持 `agent-proxy` v2 的明文或 Base64 订阅格式，包括 Shadowsocks 和基于 TCP 的 VLESS。UDP 通过 Shadowsocks 原生 UDP 或 VLESS XUDP 转发。
+`proxy-selector` 为 SOCKS5、HTTP 和 Linux TPROXY 请求匹配出口，再由出口策略筛选候选节点。支持 Shadowsocks、VLESS、SOCKS5 和 VMess 上游、多跳转发、直连、黑洞和虚拟输出。
 
 ## 运行
 
-使用 Go 1.27.1 或更新版本。复制配置，把 `subscription.url` 改成订阅的 HTTP(S) 地址、本地路径或 `file:///绝对路径`。
+使用 Go 1.27.1 或更新版本。在 `outputs` 中配置上游和筛选策略，在 `input_groups` 中配置监听入口和路由。
 
 ```sh
-cp examples/sticky.yaml config.yaml
-go build -buildvcs=false -tags with_utls ./cmd/proxy-selector
+cp examples/outputs.yaml config.yaml
+./build-proxy-selector.sh
 ./proxy-selector -c config.yaml
 ```
 
-默认在 `127.0.0.1:1080` 监听。对其他机器开放时，配置 `socks5.listen`、`socks5.username` 和 `socks5.password`。使用 `socks5h` 让域名通过节点解析。
+如需在目标机器部署独立测速服务端 `probe-server`，使用独立脚本构建：
+
+```sh
+./build-probe-server.sh
+./probe-server -listen :9090 -token your-secret-token
+```
+
+顶层 `data` 必填，例如 `data: ./data`。相对路径以配置文件所在目录为基准，也可填写绝对路径。Geo 数据缓存保存在该目录的 `geodata/` 下，订阅缓存保存在 `subscriptions/` 下。缓存文件名包含源链接的 SHA-256，链接变更会使用对应的缓存。
+
+将示例中的订阅地址和直配节点换成实际值。双入口示例在 `127.0.0.1:1080` 提供 SOCKS5，在 `127.0.0.1:8080` 提供 HTTP 代理。使用 `socks5h` 让域名通过节点解析。
 
 ```sh
 curl --proxy socks5h://127.0.0.1:1080 https://example.com/
+curl --proxy http://127.0.0.1:8080 http://example.com/
+curl --proxy http://127.0.0.1:8080 https://example.com/
 ```
+
+## 上游代理
+
+`outputs` 中的每个输出用 `type` 指定类型，按需填写 `options`。使用 `input_groups` 时，每个输出需要唯一的 `key`。多种上游的配置见 [混合上游示例](examples/outputs.yaml)。
+
+| 类型 | 配置 |
+| --- | --- |
+| `url` | `url` 填写订阅的 HTTP(S) 链接，`refresh` 默认 `6h`。明文和 Base64 列表可混合 `ss://`、`vless://`、`socks5://` 及 v2rayN Base64 JSON `vmess://` 链接。 |
+| `socks5` | `server` 使用 `host:port`，`name` 可选。`username` 和 `password` 成对填写。支持 TCP CONNECT 和 UDP ASSOCIATE。 |
+| `vmess` | 填写 `server` 和 `uuid`，可设置 `name`。`security` 默认 `auto`，`alter_id` 默认 `0`。`transport` 支持 `tcp`（默认）和 `ws`，均可启用 `tls`。 |
+| `direct` | 使用本机 DNS 和出站路由转发 TCP 和 UDP。`options` 可省略或填写 `{}`。可由路由、虚拟输出或 `detour` 显式引用。 |
+| `blackhole` | 关闭命中的 TCP 连接，静默丢弃 UDP 报文。`options` 可省略或填写 `{}`。由路由直接引用，命中后结束该请求。 |
+| `virtual` | `output_key` 是有序的输出键列表，可引用代理、`direct` 和其他虚拟输出。合并候选时按连接配置和 `detour` 去重，保留最先出现的节点。 |
+
+VMess 的 `server_name` 用于 TLS 校验，默认取服务器主机名。WebSocket 的 `ws_path` 默认 `/`，`ws_host` 默认取 `server`。启用 VMess 负载加密时，单个 UDP 数据报的负载上限为 15,000 字节。
+
+启动时并发下载路由、虚拟引用和 `detour` 能到达的订阅。订阅至少含一个可构建的出站节点才会写入缓存。下载、校验或写盘失败时，启动使用同一链接的有效缓存。指向同一订阅输出的引用共用加载和刷新结果。每条订阅独立刷新，失败时保留该输出最近一次成功的节点和缓存。
+
+首轮有任一可达输出拿到节点，或有路由指向 `blackhole`，服务即可启动。请求走到空输出时返回转发失败，待订阅刷新后恢复。
+
+### 多跳代理
+
+在静态代理或 `url` 输出上设置 `detour`，填写前置输出的 `key`。例如路由选中 `exit` 且 `exit` 设置 `detour: relay` 时，流量按 `本机 → relay → exit → 目标` 转发。前置代理也可以配置 `detour`。引用虚拟输出时使用它返回的候选顺序，配置加载时检查引用和循环。 [多跳、直连和黑洞示例](examples/detour.yaml) · [多跳与目标代理测速选择示例](examples/detour_lowest_latency.yaml)
+
+前置策略根据后一跳的服务器主机和所需协议选路。SOCKS5 UDP 的控制连接和报文走同一条链。VMess 和 VLESS 的 UDP 由 TCP 承载，Shadowsocks 使用 UDP。每个最终候选共享 5 秒的前置尝试时间，请求总预算为 15 秒。配置的路径耗尽后，返回转发失败。
+
+链式节点的健康检查通过实际前置路径进行。前置订阅刷新后重新探测相关节点。已有连接沿用已建立的路径，新连接根据当前候选选路。
+
+## 代理入口
+
+每个组需要非空的 `inputs` 和 `routers` 列表。`inputs` 中的每个条目用 `type` 选择协议，用 `options` 配置该入口。同组入口使用同一份路由规则。配置见 [多入口组示例](examples/inputs.yaml)。
+
+| 类型 | 转发能力 | 专属参数 |
+| --- | --- | --- |
+| `socks5` | TCP CONNECT、UDP ASSOCIATE | `handshake_timeout` 默认 `30s`，`udp_idle_timeout` 默认 `2m` |
+| `http` | HTTP/1.1 正向代理，HTTPS 通过 CONNECT 隧道转发 | `read_header_timeout` 默认 `10s` |
+| `tproxy` | Linux 透明 TCP 和 UDP | `network` 可选 `tcp` 或 `udp`，省略时同时监听。`udp_idle_timeout` 默认 `2m`。 |
+
+SOCKS5 和 HTTP 可以逐入口配置 `listen`、`username` 和 `password`。HTTP 使用代理 Basic 认证，SOCKS5 使用用户名密码协商。对其他机器开放这些入口时建议填写用户名和密码。
+
+### Linux TPROXY
+
+`listen` 使用字面 IP 和非零端口。每条入口监听一个地址族，双栈分别配置 `0.0.0.0:7893` 和 `[::]:7893`。路由匹配使用原始目的 IP 和端口，UDP 回复以该端点为源。示例使用 `127.0.0.1:1081` 上的 SOCKS5 上游。 [双栈入口示例](examples/tproxy.yaml)
+
+监听进程需要 `CAP_NET_ADMIN` 或 `CAP_NET_RAW`。由部署方设置 nftables 和策略路由。以下规则仅捕获从 `lan0` 到两个示例目标地址的 TCP 和 UDP 流量。部署时将接口、目标地址、mark 和路由表号换成实际值。应用发起的上游连接走普通出站路由。 [Linux TPROXY 文档](https://docs.kernel.org/networking/tproxy.html) · [透明套接字权限](https://man7.org/linux/man-pages/man2/IP_TRANSPARENT.2const.html)
+
+```nft
+table inet proxy_selector {
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+        iifname "lan0" ip daddr 203.0.113.80 meta l4proto { tcp, udp } tproxy to :7893 meta mark set 0x1 accept
+        iifname "lan0" ip6 daddr 2001:db8::80 meta l4proto { tcp, udp } tproxy to :7893 meta mark set 0x1 accept
+    }
+}
+```
+
+给带标记的流量配置 IPv4 和 IPv6 本地路由，再应用捕获规则。 [nftables TPROXY 文档](https://netfilter.org/projects/nftables/manpage.html)
+
+```sh
+ip -4 rule add fwmark 0x1/0x1 lookup 100
+ip -4 route add local 0.0.0.0/0 dev lo table 100
+ip -6 rule add fwmark 0x1/0x1 lookup 100
+ip -6 route add local ::/0 dev lo table 100
+```
+
+内核拦截可在隔离的 Linux 网络命名空间中验证。用 veth 将客户端连到代理，应用上述规则，并通过 SOCKS5 上游访问两个目标地址的回显服务。分别验证 IPv4 和 IPv6 的 TCP、UDP 数据往返，以及客户端看到的 UDP 回包源 IP 和端口与原始目的端点一致。
+
+## 路由
+
+`input_groups[].routers` 是按声明顺序匹配的平铺列表。每条规则的 `type` 指定匹配器，`options` 指定匹配参数，`output_key` 引用单个已定义出口。第一条命中的规则决定出口，重试范围限于该输出返回的节点。
+
+| 类型 | `options` |
+| --- | --- |
+| `protocol` | `protocols` 填写 `tcp`、`udp` 或两者。HTTP 和 CONNECT 使用 `tcp`。 |
+| `domain` | `domains` 填写要精确匹配的完整域名。 |
+| `domain_suffix` | `domains` 填写域名后缀。`example.com` 匹配主域和各级子域。 |
+| `domain_keyword` | `keywords` 填写可出现在域名任意位置的关键字。 |
+| `domain_wildcard` | `patterns` 填写完整域名通配表达式，例如 `*.example.com`。`*` 匹配零个或多个字节，可跨分隔点。`?` 匹配一个字节。 |
+| `domain_regex` | `patterns` 填写 regexp2 表达式，支持前瞻、后顾和反向引用。 |
+| `cidr` | `cidrs` 填写 IPv4 或 IPv6 前缀。 |
+| `ip_suffix` | `suffixes` 填写同地址族的 IP 后缀，例如 `192.0.2.43/13` 比较地址低 13 位。 |
+| `geosite` | `groups` 填写 GeoSite 集合名称。`microsoft@cn` 筛选带相应属性的条目，`'!cn'` 匹配集合以外的域名。 |
+| `geoip` | `codes` 填写 GeoIP 分类名称。`lan` 匹配私有、回环、链路本地、组播和未指定地址。DAT 模式支持 `'!CN'` 取反。 |
+| `ip_asn` | `asns` 填写自治系统编号列表，例如 `[13335, 15169]`。 |
+| `port` | `ports` 填写单个目的端口表达式字符串，例如 `'53'` 或 `'80/443,8000-8100'`。端口取值为 `1` 至 `65535`。`-` 包含区间两端，`/` 和 `,` 分隔多个端口或区间。 |
+| `and` | `conditions` 填写非空条件列表，全部命中时匹配。 |
+| `or` | `conditions` 填写非空条件列表，任一命中时匹配。 |
+| `not` | `conditions` 填写一个条件，反转它的匹配结果。 |
+| `all` | 匹配所有请求，可放在列表末尾作为默认路由。 |
+
+域名参数使用非空字符串列表，任一项命中即匹配。匹配读取请求携带的域名，忽略大小写与末尾点。
+
+逻辑路由的每个条件填写一个普通匹配器的 `type` 和 `options`。`and` 遇到首个失败条件即停止，`or` 遇到首个命中条件即停止。以下规则同时匹配域名后缀和目的端口。
+
+```yaml
+routers:
+  - type: and
+    options:
+      conditions:
+        - {type: domain_suffix, options: {domains: ["example.com"]}}
+        - {type: port, options: {ports: '443/8000-8100,8443'}}
+    output_key: main
+  - {type: all, output_key: local}
+```
+
+在 Go 中使用 `config.RegisterRouter[Options](name, factory)` 扩展匹配方式。加载配置前注册类型，工厂接收解码后的 `Options`，返回 `routing.Matcher` 和 `error`。注册的匹配器可用于独立路由和逻辑条件，接收包含协议和目的地址的 `routing.Request`，并可被并发调用。
+
+### IP 解析与 Geo 数据
+
+目标为域名时，`cidr`、`ip_suffix`、`geoip` 和 `ip_asn` 默认通过系统解析器获取一个目标 IP，优先 IPv4。同一次选路中的规则和条件共享 DNS 查询结果与 Geo 数据快照。匹配器可设置 `options.no_resolve: true`，使用字面 IP 或前面已取得的 IP。DNS 查询最多使用 5 秒，并计入 15 秒建连预算。实际转发使用原始目的地址。
+
+`geodata` 中的 `geosite`、`geoip`、`asn` 各自填写一个 HTTP(S) 链接。GeoSite 读取 DAT，GeoIP 根据内容识别 DAT 或 MMDB，ASN 读取 MMDB。`geoip` 只配置 `lan` 时使用内建匹配。可选填写 `geodata.output_key` 指定下载和刷新 Geo 数据所使用的出口（支持代理、`direct`、虚拟输出、`detour` 及带 `selection` 策略的出口，不能引用 `blackhole`）；配置后下载严格经该出口转发，不回退直连。
+
+启动时优先加载路由需要的有效缓存，缓存缺失或损坏时下载。顶层 `geodata_refresh` 默认 `24h`，设为 `0s` 可关闭定时刷新。到期缓存可用于启动，并在后台刷新。新数据通过文件和路由集合校验后才替换缓存与内存快照。刷新失败时继续使用有效缓存。单份 Geo 文件上限为 128 MiB。 [Geo 数据配置示例](examples/geodata.yaml)
+
+### 旧配置与迁移
+
+只配置顶层 `inputs` 或 `socks5` 的旧式入口简写使用一条 `all` 路由，按声明顺序合并代理输出。单一输出可使用任意类型，混用 `direct` 或 `blackhole` 与其他输出时使用 `input_groups` 显式选路。省略入口时默认在 `127.0.0.1:1080` 启用 SOCKS5。顶层 `subscription` 等效于一条 `url` 输出，同时填写 `outputs` 和 `subscription` 会报告配置冲突。
+
+迁移旧式子 `routers` 时，按原叶子顺序生成平铺规则。把通往每个叶子的匹配器按原顺序合并到一条 `and` 路由的 `conditions` 中，沿用该叶子的 `output_key`。
+
+将旧入口组或顶层的 `selection` 移到输出。旧入口组引用多个输出时，用第一个虚拟输出按原顺序合并来源。多条策略可分到连续嵌套的虚拟输出上，每个输出配置一个策略，由路由引用最后一层。原来使用 `subscription` 的文件可将它改成带 `key` 的 `url` 输出。修改配置后重启进程。
+
+升级缓存配置时，在顶层填写 `data`，将 `geodata` 的每个旧对象改成它的下载链接。原先读取本地订阅文件的配置需改用 HTTP(S) 订阅链接。
 
 ## 策略
 
-通过 `selection.strategy` 选择策略，配置在启动时读取。`selection.options` 使用选中策略的参数。
+提供候选的输出可在 `selection` 对象中配置一个 `strategy` 和对应的 `options`。配置策略的输出会探测所引用的节点，并在每次请求时筛选候选节点。省略策略时直接使用节点顺序或虚拟输出的合并顺序。多个路由引用同一输出时共用策略的探测、轮询和粘性状态。
+
+全部策略均支持可选的公共过滤阈值：`max_latency`（默认 `0s` 不限）与 `min_bandwidth`（默认 `0` 不限，支持 `"20Mbps"`、`"5MB/s"` 或整数字节/秒；设置正值时须搭配启用下行测速的 `probe.type: speedtest`）。
 
 | 策略 | 专属参数 | 行为 |
 | --- | --- | --- |
-| `sticky`（默认） | `ttl` 默认 `5m` | 同一目标主机的 TCP 和 UDP 优先复用此前成功的健康节点。绑定失效时按延迟选择。 |
-| `lowest_latency` | `max_latency` 默认 `0s`，表示不限 | 按当前协议的延迟排序。设为正值时只尝试平滑延迟不超过上限的节点。 |
-| `round_robin` | `batch_size` 默认 `1` | 按订阅顺序轮询，每个节点连续分配一批新路径。TCP 和 UDP 各用一个游标。 |
-| `failover` | `failback_delay` 默认 `0s` | 按订阅顺序回退。恢复的节点在等待期内排在候选尾部。 |
+| `sticky` | `ttl` 默认 `5m` | 同一目标主机的 TCP 和 UDP 优先复用此前成功的健康节点。绑定失效时按延迟选择。 |
+| `lowest_latency` | `tolerance` 默认 `0s` | 按当前协议的最新延迟排序（`speedtest` 模式采用多次采样的 P50 中位数）。`tolerance` 设为正值时，仅当更快的节点延迟优势超过容差或当前节点失效才切换首选节点。 |
+| `highest_bandwidth` | `tolerance` 默认 `0`（如 `"10Mbps"`） | 须搭配启用下行测速的 `probe.type: speedtest`。按实测下行带宽降序排列（带宽相同时按延迟升序）。`tolerance` 设为正值时，仅当更快节点带宽高出当前锁定节点超过容差或当前节点失效才切换。 |
+| `round_robin` | `batch_size` 默认 `1` | 按传入的候选顺序轮询，每个节点连续分配一批新路径。TCP 和 UDP 各用一个游标。 |
+| `failover` | `failback_delay` 默认 `0s` | 按传入的候选顺序回退。恢复的节点在等待期内排在候选尾部。 |
 
-四种配置见 [examples](examples/)。探测参数配置在 `selection.options.probe` 下。
+### 探测配置
+
+探测参数位于 `selection.options.probe`，通过 `type` 选择探测类型（默认 `http`，支持 `http` 与 `speedtest`），具体探测参数位于 `probe.options`。配置见 [examples](examples/)（精确测速示例见 [speedtest.yaml](examples/speedtest.yaml)）。
+
+**公共参数（`selection.options.probe`）**：
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `interval` | `60s` | 两轮探测之间的等待时间。 |
-| `timeout` | `5s` | 每个节点的单次 TCP 或 UDP 探测超时。 |
-| `tcp_url` | `https://www.gstatic.com/generate_204` | 经节点发起 HTTP GET，收到 2xx 响应头即为成功。 |
-| `udp_dns` | `1.1.1.1:53` | UDP DNS 探测服务器，格式为 IP 和端口。探测查询 `example.com.` 的 A 记录。 |
+| `type` | `http` | 探测类型，支持 `http`（HTTP 链接检测）或 `speedtest`（对接目标机 `probe-server` 精确延迟/抖动/带宽检测）。 |
+| `interval` | `60s` | 两轮探测之间的等待时间；设为 `0s` 可关闭定时轮询（仅响应节点更新与触发事件）。 |
+| `timeout` | `http`: `5s`；`speedtest`: `max(15s, dl+ul+5s)` | 每个节点的单次探测超时。`speedtest` 开启带宽测速时须大于 `download_duration + upload_duration`。 |
+| `udp_dns` | `1.1.1.1:53` | UDP DNS 探测服务器，格式为 IP 和端口，查询 `example.com.` 的 A 记录。显式设为 `""` 可关闭主动 UDP 探测（此时 UDP 选路复用 TCP 健康状态与指标）。 |
+| `lazy` | `false` | 启用惰性探测后，仅在输出被路由命中时触发探测，空闲周期跳过定时轮询。 |
+| `max_failed_times` | `5` | 单个节点连续转发建连失败达到该次数时，触发带冷却防抖的强制健康检查；设为 `0` 关闭。 |
+| `concurrency` | `8` | 单轮探测的并发 worker 数量（`speedtest` 多节点模式下控制阶段 A 无负载 RTT 并发数）。 |
 
-策略在启动和订阅更新后触发探测，使用 20% 的最新样本权重计算平滑延迟。首轮探测尚无成功结果时，TCP 请求会收到 SOCKS5 失败回复。运行时刷新失败会保留当前节点池，现有路径继续使用原节点。用 `-debug` 查看每个节点的探测结果。
+**`type: http` 专属参数（`selection.options.probe.options`）**：
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `url` | `https://www.gstatic.com/generate_204` | 经节点发起 HTTP 探测的目标地址。 |
+| `method` | `get` | TCP 探测使用的 HTTP 方法，支持 `get` 或 `head`。 |
+| `expected_status` | `200-299` | 期望的 HTTP 状态码表达式，支持 `*`、单值（`204`）、`/` 分隔（`200/302`）、`-` 区间（`200-299`）及组合（`200/302/400-503`）。 |
+| `unified_delay` | `false` | 启用后复用同一连接发送两次 HTTP 请求，以第二次纯往返耗时作为延迟，消除不同协议握手开销差异；连接不可复用时自动回退首次耗时。 |
+
+**`type: speedtest` 专属参数（`selection.options.probe.options`）**：
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `server` | 必填 | 目标机器 `probe-server` 监听地址，格式 `host:port`。 |
+| `token` | 必填 | 强制 HMAC-SHA256 鉴权密钥，须与服务端一致（明文不在网络传输）。 |
+| `ping_count` | `5` | 建立连接后连续 Ping/Pong 采样次数，统计 Min/Avg/P50/P95/Max 与抖动（Jitter），以 P50 作为主延迟。 |
+| `download_bytes` | `8MiB` | 下行测速最大字节数（支持 `KiB`/`MiB`/`MB` 或整数）；设为 `0` 可关闭下行测速（仅测精确 RTT 与抖动）。 |
+| `download_duration` | `3s` | 下行测速最大时长（先触达字节数或时长即停止）；设为 `0s` 关闭下行测速。 |
+| `upload_bytes` | `0` | 上行测速最大字节数，默认 `0` 关闭以节省流量；开启后由服务端接收侧计算稳态速率回传。 |
+| `upload_duration` | `0s` | 上行测速最大时长；仅设 `upload_bytes` 或 `upload_duration` 其一时另一项自动补齐默认上限（`8MiB` / `3s`）。 |
+| `warmup_duration` | `200ms` | 带宽测速剔除 TCP 慢启动预热期的时长，设为 `0s` 关闭。 |
+| `bandwidth_concurrency` | `1` | 多节点测速阶段 B（带宽测试）的最大并发数。默认 `1` 避免多节点同时拉流争抢本地链路导致测速失真。 |
+| `bandwidth_interval` | `0s` | 带宽测速缓存间隔。`0s` 表示每轮都重测带宽；设为正值（如 `10m`）时，间隔内仅做轻量 RTT 采样并复用上次实测带宽。 |
+
+多节点使用 `type: speedtest` 时，探测自动分为两个无干扰阶段：阶段 A 按 `concurrency` 并发执行无负载 RTT/抖动采样（快速淘汰不可达节点），阶段 B 仅对健康节点按 P50 延迟升序、受 `bandwidth_concurrency` 限制依次测量稳态带宽；单节点时自动在单连接上一次完成全流程。
+
+策略在启动和关联订阅更新后触发探测（`lazy: true` 时在首次命中后触发），直接使用最新一次成功探测结果并保留最近 10 次探测历史。默认 `INFO` 日志会记录每轮探测汇总（含 `probe_type`、`best_tcp_latency`、`best_download`）、节点健康状态变化（含 `jitter`、`download`、`upload`）以及达到 `max_failed_times` 触发的强制探测；用 `-debug` 查看每次单节点完整探测明细（含建连、握手、RTT 各分位与带宽）。
+
+## 目标机测速服务端（probe-server）
+
+`probe-server` 是部署在目标测试机器上的轻量级纯 TCP 二进制测速服务端，强制启用 HMAC-SHA256 Token 鉴权，零外部代理依赖，不依赖 HTTP 协议与 TLS。
+
+```sh
+# 独立构建
+./build-probe-server.sh
+
+# 命令行直接启动（也可通过 PROBE_SERVER_TOKEN 环境变量传入密钥）
+./probe-server -listen 0.0.0.0:9090 -token replace-with-your-secret-token
+
+# 使用配置文件启动（命令行显式参数可覆盖配置文件）
+./probe-server -c examples/probe-server.yaml
+```
+
+完整配置项见 [examples/probe-server.yaml](examples/probe-server.yaml)，支持 `listen`、`token`（必填）、`max_conns`、`max_download_bytes`、`max_download_duration`、`max_upload_bytes`、`max_upload_duration`、`max_ping_count`、`idle_timeout`。
 
 ## 验证
 
 ```sh
+go vet -tags with_utls ./...
 go test -tags with_utls ./...
 go test -tags with_utls -race ./...
 ```
+
+## 安装包部署（deb / rpm）
+
+推送 `v*` 标签（如 `v0.1.0`）后，[release.yml](.github/workflows/release.yml) 会自动构建 `proxy-selector` 与 `probe-server` 两个独立软件包的 `amd64` 与 `arm64` 架构 `.deb` 和 `.rpm` 包，并发布到 GitHub Releases（附带 `SHA256SUMS`）。
+
+```sh
+# proxy-selector（代理主机）
+sudo apt-get install ./proxy-selector_<version>-1_amd64.deb
+# 或 RHEL / Rocky / Alma / Fedora:
+sudo dnf install ./proxy-selector-<version>-1.x86_64.rpm
+
+# probe-server（目标测速机器）
+sudo apt-get install ./probe-server_<version>-1_amd64.deb
+# 或 RHEL / Rocky / Alma / Fedora:
+sudo dnf install ./probe-server-<version>-1.x86_64.rpm
+```
+
+`proxy-selector` 安装包包含：
+- 可执行文件：`/usr/bin/proxy-selector`（支持 `proxy-selector -version` 查看版本）
+- 配置文件：`/etc/proxy-selector/config.yaml`（升级时保留已有修改；完整示例位于 `/usr/share/doc/proxy-selector/examples/`）
+- 数据目录：`/var/lib/proxy-selector`
+- systemd 服务：`/usr/lib/systemd/system/proxy-selector.service`（以 `proxy-selector` 系统用户运行，并预置 `CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE` 权限以支持 Linux TPROXY）
+
+`probe-server` 安装包包含：
+- 可执行文件：`/usr/bin/probe-server`（支持 `probe-server -version` 查看版本）
+- 配置文件：`/etc/probe-server/config.yaml`（升级时保留已有修改，启动前须填写非空 `token`；示例位于 `/usr/share/doc/probe-server/examples/probe-server.yaml`）
+- systemd 服务：`/usr/lib/systemd/system/probe-server.service`（以 `probe-server` 系统用户运行，预置 `CAP_NET_BIND_SERVICE`）
+
+编辑对应配置文件后启动并启用服务：
+
+```sh
+# proxy-selector
+sudo systemctl enable --now proxy-selector
+sudo journalctl -u proxy-selector -f
+
+# probe-server（在目标机器上）
+sudo systemctl enable --now probe-server
+sudo journalctl -u probe-server -f
+```
+
+本地如已安装 [nFPM](https://nfpm.goreleaser.com/)，也可直接构建全部安装包到 `dist/`（可通过 `TARGETS=probe-server` 仅打包单个组件）：
+
+```sh
+./packaging/package.sh v0.1.0
+```
+
+## 发布
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+包含 `-` 的标签（如 `v0.1.0-rc.1`）会自动标记为 GitHub Prerelease。

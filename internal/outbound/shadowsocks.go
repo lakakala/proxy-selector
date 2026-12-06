@@ -12,28 +12,28 @@ import (
 )
 
 type shadowsocksDialer struct {
-	endpoint string
+	endpoint M.Socksaddr
 	method   shadowsocks.Method
 }
 
-func newShadowsocks(ctx context.Context, node subscription.Node) (Dialer, error) {
+func newShadowsocks(ctx context.Context, node subscription.Node) (*shadowsocksDialer, error) {
 	method, err := shadowsocks.CreateMethod(ctx, node.Method, shadowsocks.MethodOptions{
 		Password: node.Password,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create Shadowsocks method: %w", err)
 	}
-	return &shadowsocksDialer{endpoint: node.Endpoint(), method: method}, nil
+	return &shadowsocksDialer{endpoint: M.ParseSocksaddrHostPort(node.Host, node.Port), method: method}, nil
 }
 
-func (d *shadowsocksDialer) DialTCP(ctx context.Context, dst M.Socksaddr) (net.Conn, error) {
-	return openStream(ctx, d.endpoint, func(conn net.Conn) (net.Conn, error) {
+func (d *shadowsocksDialer) dialTCP(ctx context.Context, transport serverTransport, dst M.Socksaddr) (net.Conn, error) {
+	return openStream(ctx, transport, d.endpoint, func(conn net.Conn) (net.Conn, error) {
 		return d.method.DialConn(conn, dst)
 	})
 }
 
-func (d *shadowsocksDialer) DialUDP(ctx context.Context, _ M.Socksaddr) (net.PacketConn, error) {
-	conn, err := (&net.Dialer{}).DialContext(ctx, "udp", d.endpoint)
+func (d *shadowsocksDialer) dialUDP(ctx context.Context, transport serverTransport, _ M.Socksaddr) (net.PacketConn, error) {
+	conn, err := transport.dialUDP(ctx, d.endpoint)
 	if err != nil {
 		return nil, err
 	}

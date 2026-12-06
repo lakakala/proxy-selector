@@ -1,0 +1,25 @@
+[Unit]
+Description=proxy-selector proxy router
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=proxy-selector
+Group=proxy-selector
+WorkingDirectory=/var/lib/proxy-selector
+ExecStart=/usr/bin/proxy-selector -c /etc/proxy-selector/config.yaml
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+StateDirectory=proxy-selector
+StateDirectoryMode=0750
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

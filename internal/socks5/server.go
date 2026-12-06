@@ -11,17 +11,13 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
-	"github.com/sagernet/sing/common"
 	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 
-	"proxy-selector/internal/outbound"
-	"proxy-selector/internal/strategy"
+	"proxy-selector/internal/forward"
+	"proxy-selector/internal/input"
 )
 
 const (
@@ -36,44 +32,54 @@ const (
 	replyFailure = 0x01
 	replyCommand = 0x07
 	replyAddress = 0x08
-
-	handshakeTimeout = 30 * time.Second
-	dialBudget       = 15 * time.Second
-	attemptTimeout   = 5 * time.Second
 )
 
 var emptyBound = M.SocksaddrFrom(netip.IPv4Unspecified(), 0)
 
 type Config struct {
-	Listen   string `yaml:"listen"`
-	Username string `yaml:"username"`
-	Password string `yaml:"password"`
+	Listen           string        `yaml:"listen"`
+	Username         string        `yaml:"username"`
+	Password         string        `yaml:"password"`
+	HandshakeTimeout time.Duration `yaml:"handshake_timeout"`
+	UDPIdleTimeout   time.Duration `yaml:"udp_idle_timeout"`
+}
+
+func DefaultConfig() Config {
+	return Config{
+		Listen:           "127.0.0.1:1080",
+		HandshakeTimeout: 30 * time.Second,
+		UDPIdleTimeout:   2 * time.Minute,
+	}
+}
+
+func (c Config) ListenAddress() string {
+	return c.Listen
 }
 
 func (c Config) Validate() error {
-	host, port, err := net.SplitHostPort(c.Listen)
-	if err != nil {
-		return errors.New("socks5.listen must be a host:port address")
+	if err := input.ValidateListener("socks5", c.Listen, c.Username, c.Password); err != nil {
+		return err
 	}
-	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-		return errors.New("socks5.listen must specify a numeric port")
+	if c.HandshakeTimeout <= 0 {
+		return errors.New("socks5.handshake_timeout must be positive")
 	}
-	if (c.Username == "") != (c.Password == "") {
-		return errors.New("socks5.username and socks5.password must be set together")
+	if c.UDPIdleTimeout <= 0 {
+		return errors.New("socks5.udp_idle_timeout must be positive")
 	}
 	if len(c.Username) > 255 || len(c.Password) > 255 {
 		return errors.New("SOCKS5 credentials may contain at most 255 bytes each")
 	}
-	ip, _ := netip.ParseAddr(host)
-	if c.Username == "" && !ip.Unmap().IsLoopback() && !strings.EqualFold(host, "localhost") {
-		return errors.New("non-loopback SOCKS5 listeners require username and password")
-	}
 	return nil
+}
+
+func (c Config) Bind(ctx context.Context, router forward.Router) (input.Endpoint, error) {
+	server := &Server{Config: c, Router: router}
+	return input.BindTCP(ctx, c.Listen, server.Serve)
 }
 
 type Server struct {
 	Config
-	Strategy strategy.Strategy
+	Router forward.Router
 }
 
 func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
@@ -107,7 +113,7 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 }
 
 func (s *Server) handle(ctx context.Context, conn net.Conn) error {
-	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(s.HandshakeTimeout)); err != nil {
 		return err
 	}
 	if err := s.negotiate(conn); err != nil {
@@ -207,72 +213,30 @@ func writeReply(w io.Writer, code byte, bound M.Socksaddr) error {
 }
 
 func (s *Server) handleTCP(ctx context.Context, client net.Conn, dst M.Socksaddr) error {
-	selection := s.Strategy.Select(strategy.Request{Protocol: strategy.TCP, Host: dst.AddrString()})
-	upstream, err := tryNodes(ctx, selection, func(ctx context.Context, node outbound.Dialer) (net.Conn, error) {
-		return node.DialTCP(ctx, dst)
-	})
+	if err := client.SetDeadline(time.Time{}); err != nil {
+		return err
+	}
+	upstream, err := s.Router.DialTCP(ctx, dst)
+	if errors.Is(err, forward.ErrBlackhole) {
+		return nil
+	}
 	if err != nil {
+		_ = client.SetWriteDeadline(time.Now().Add(s.HandshakeTimeout))
 		if replyErr := writeReply(client, replyFailure, emptyBound); replyErr != nil {
 			return replyErr
 		}
 		return err
 	}
 	defer upstream.Close()
-	stop := context.AfterFunc(ctx, func() { _ = upstream.Close() })
-	defer stop()
+	if err := client.SetWriteDeadline(time.Now().Add(s.HandshakeTimeout)); err != nil {
+		return err
+	}
 	if err := writeReply(client, replySuccess, emptyBound); err != nil {
 		return err
 	}
-	if err := client.SetDeadline(time.Time{}); err != nil {
+	if err := client.SetWriteDeadline(time.Time{}); err != nil {
 		return err
 	}
-	var relay sync.WaitGroup
-	relay.Go(func() { copyHalf(client, upstream) })
-	copyHalf(upstream, client)
-	relay.Wait()
+	forward.RelayTCP(ctx, client, upstream, client)
 	return nil
-}
-
-func copyHalf(dst, src net.Conn) {
-	if _, err := io.Copy(dst, src); err != nil {
-		_ = dst.Close()
-		_ = src.Close()
-		return
-	}
-	if half, ok := common.Cast[N.WriteCloser](dst); ok && half.CloseWrite() == nil {
-		return
-	}
-	_ = dst.Close()
-}
-
-func tryNodes[T io.Closer](ctx context.Context, selection strategy.Selection,
-	open func(context.Context, outbound.Dialer) (T, error),
-) (T, error) {
-	ctx, cancel := context.WithTimeout(ctx, dialBudget)
-	defer cancel()
-	var zero T
-	var lastErr error
-	for _, candidate := range selection.Candidates {
-		if ctx.Err() != nil {
-			break
-		}
-		attempt, cancel := context.WithTimeout(ctx, attemptTimeout)
-		conn, err := open(attempt, candidate.Node.Dialer)
-		cancel()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if selection.OnSuccess != nil {
-			selection.OnSuccess(candidate)
-		}
-		return conn, nil
-	}
-	if lastErr != nil {
-		return zero, fmt.Errorf("all attempted nodes failed: %w", lastErr)
-	}
-	if err := ctx.Err(); err != nil {
-		return zero, err
-	}
-	return zero, errors.New("no healthy upstream node")
 }

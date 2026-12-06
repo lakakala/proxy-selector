@@ -1,0 +1,22 @@
+data: ./data
+geodata_refresh: 24h
+
+geodata:
+  geosite: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat
+  geoip: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat
+  asn: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb
+  output_key: proxy
+
+outputs:
+  - {key: local, type: direct}
+  - {key: drop, type: blackhole}
+  - {key: proxy, type: socks5, options: {server: "127.0.0.1:1081"}}
+
+input_groups:
+  - inputs: [{type: socks5}, {type: http}]
+    routers:
+      - {type: geosite, options: {groups: [category-ads-all]}, output_key: drop}
+      - {type: ip_asn, options: {asns: [13335]}, output_key: proxy}
+      - {type: geoip, options: {codes: [lan, CN]}, output_key: local}
+      - {type: ip_suffix, options: {suffixes: ['192.0.2.43/13'], no_resolve: true}, output_key: local}
+      - {type: all, output_key: proxy}

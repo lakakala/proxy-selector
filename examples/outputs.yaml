@@ -1,0 +1,35 @@
+data: ./data
+
+outputs:
+  - key: main
+    type: url
+    options:
+      url: "https://subscription.example.com/list"
+      refresh: 6h
+  - key: local
+    type: socks5
+    options:
+      name: local-proxy
+      server: "127.0.0.1:1081"
+  - key: edge
+    type: vmess
+    options:
+      name: edge
+      server: "proxy.example.com:443"
+      uuid: "00000000-0000-4000-8000-000000000001"
+      transport: ws
+      tls: true
+      server_name: "proxy.example.com"
+      ws_path: "/vmess"
+  - key: combined
+    type: virtual
+    options: {output_key: [main, local, edge]}
+    selection:
+      strategy: sticky
+input_groups:
+  - inputs:
+      - type: socks5
+      - type: http
+    routers:
+      - type: all
+        output_key: combined

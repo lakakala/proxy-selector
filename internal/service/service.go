@@ -6,81 +6,168 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
-	"time"
+
+	M "github.com/sagernet/sing/common/metadata"
 
 	"proxy-selector/internal/config"
-	"proxy-selector/internal/outbound"
-	"proxy-selector/internal/socks5"
-	"proxy-selector/internal/subscription"
+	"proxy-selector/internal/forward"
+	"proxy-selector/internal/geodata"
+	"proxy-selector/internal/input"
+	"proxy-selector/internal/routing"
+	"proxy-selector/internal/strategy"
 )
 
-func Serve(ctx context.Context, listener net.Listener, cfg config.Config) error {
-	defer listener.Close()
-	nodes, err := loadNodes(ctx, cfg.Subscription.URL)
+type boundInput struct {
+	group    int
+	protocol string
+	endpoint input.Endpoint
+}
+
+type Service struct {
+	outputs *outputGraph
+	inputs  []boundInput
+	geodata *geodata.Store
+}
+
+// Listen binds all configured inputs before any of them starts serving.
+func Listen(ctx context.Context, cfg config.Config) (*Service, error) {
+	if len(cfg.InputGroups) == 0 {
+		return nil, errors.New("no proxy inputs configured")
+	}
+	if strings.TrimSpace(cfg.DataDir) == "" {
+		return nil, errors.New("data must specify a non-empty directory path")
+	}
+	store, err := geodata.NewStore(cfg.DataDir, cfg.Geodata, cfg.GeoRequirements)
+	if err != nil {
+		return nil, err
+	}
+	service := &Service{geodata: store}
+	var outputs []int
+	for i, group := range cfg.InputGroups {
+		if len(group.Inputs) == 0 || len(group.Routers) == 0 {
+			service.Close()
+			return nil, fmt.Errorf("input_groups[%d] requires inputs and routers", i)
+		}
+		outputs = append(outputs, group.Routers.OutputIndices()...)
+		router := forward.Router{Select: func(request routing.Request) (strategy.Selection, error) {
+			request.Geodata = store.Snapshot()
+			index, ok := group.Routers.Resolve(request)
+			if !ok {
+				return strategy.Selection{}, errors.New("no matching route")
+			}
+			if cfg.Outputs[index].Type == config.OutputBlackhole {
+				return strategy.Selection{}, forward.ErrBlackhole
+			}
+			return service.outputs.selectOutput(index, strategy.Request{
+				Protocol: request.Protocol,
+				Host:     request.Destination.AddrString(),
+			}), nil
+		}}
+		for _, entry := range group.Inputs {
+			address := entry.Options.ListenAddress()
+			endpoint, err := entry.Options.Bind(ctx, router)
+			if err != nil {
+				service.Close()
+				return nil, fmt.Errorf("input_groups[%d]: listen %s on %s: %w", i, entry.Type, address, err)
+			}
+			service.inputs = append(service.inputs, boundInput{
+				group:    i,
+				protocol: entry.Type,
+				endpoint: endpoint,
+			})
+		}
+	}
+	if cfg.GeoOutputIndex != nil && store.HasDatasets() {
+		geoIndex := *cfg.GeoOutputIndex
+		if geoIndex < 0 || geoIndex >= len(cfg.Outputs) {
+			service.Close()
+			return nil, fmt.Errorf("geodata.output_key index %d out of range", geoIndex)
+		}
+		if cfg.Outputs[geoIndex].Type == config.OutputBlackhole {
+			service.Close()
+			return nil, fmt.Errorf("geodata.output_key references blackhole output %q", cfg.Outputs[geoIndex].Key)
+		}
+		outputs = append(outputs, geoIndex)
+		geoRouter := forward.Router{Select: func(request routing.Request) (strategy.Selection, error) {
+			return service.outputs.selectOutput(geoIndex, strategy.Request{
+				Protocol: request.Protocol,
+				Host:     request.Destination.AddrString(),
+			}), nil
+		}}
+		store.SetDialContext(func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+			dst := M.ParseSocksaddr(addr)
+			if err := service.outputs.waitTCPReady(dialCtx, geoIndex, dst.AddrString()); err != nil {
+				return nil, err
+			}
+			return geoRouter.DialTCP(dialCtx, dst)
+		})
+	}
+	service.outputs = newOutputGraph(cfg.DataDir, cfg.Outputs, outputs)
+	return service, nil
+}
+
+func (s *Service) Addrs() []net.Addr {
+	addresses := make([]net.Addr, 0, len(s.inputs))
+	for _, entry := range s.inputs {
+		addresses = append(addresses, entry.endpoint.Addr())
+	}
+	return addresses
+}
+
+func (s *Service) Close() {
+	for _, entry := range s.inputs {
+		_ = entry.endpoint.Close()
+	}
+}
+
+func (s *Service) Serve(ctx context.Context) error {
+	defer s.Close()
+	err := s.outputs.load(ctx)
 	if ctx.Err() != nil {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("load initial subscription: %w", err)
+		return fmt.Errorf("load initial proxy outputs: %w", err)
 	}
-	cfg.Strategy.UpdateNodes(nodes)
-
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var workers sync.WaitGroup
-	workers.Go(func() { cfg.Strategy.Run(ctx) })
-	workers.Go(func() { refresh(ctx, cfg) })
-	defer func() {
-		cancel()
-		workers.Wait()
-	}()
-
-	slog.Info("SOCKS5 listening", "address", listener.Addr(), "strategy", cfg.StrategyName)
-	server := socks5.Server{Config: cfg.SOCKS5, Strategy: cfg.Strategy}
-	return server.Serve(ctx, listener)
-}
-
-func refresh(ctx context.Context, cfg config.Config) {
-	ticker := time.NewTicker(cfg.Subscription.Refresh)
-	defer ticker.Stop()
-	for ctx.Err() == nil {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-		nodes, err := loadNodes(ctx, cfg.Subscription.URL)
+	workers.Go(func() { s.outputs.run(ctx) })
+	if s.geodata != nil {
+		err := s.geodata.Load(ctx)
 		if ctx.Err() != nil {
-			return
+			cancel()
+			workers.Wait()
+			return nil
 		}
 		if err != nil {
-			slog.Warn("subscription refresh failed, retaining previous nodes", "error", err)
-			continue
+			cancel()
+			workers.Wait()
+			return err
 		}
-		cfg.Strategy.UpdateNodes(nodes)
+		workers.Go(func() { s.geodata.Run(ctx) })
 	}
-}
 
-func loadNodes(ctx context.Context, source string) ([]outbound.Node, error) {
-	entries, skipped, err := subscription.Load(ctx, source)
-	if err != nil {
-		return nil, err
+	var firstFailure error
+	var failed sync.Once
+	for _, entry := range s.inputs {
+		slog.Info("proxy input listening", "type", entry.protocol, "address", entry.endpoint.Addr(), "input_group", entry.group)
+		workers.Go(func() {
+			err := entry.endpoint.Serve(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			if err == nil {
+				err = errors.New("input stopped unexpectedly")
+			}
+			failed.Do(func() {
+				firstFailure = fmt.Errorf("input_groups[%d]: serve %s on %s: %w", entry.group, entry.protocol, entry.endpoint.Addr(), err)
+				cancel()
+			})
+		})
 	}
-	nodes := make([]outbound.Node, 0, len(entries))
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		node, err := outbound.New(ctx, entry)
-		if err != nil {
-			skipped++
-			continue
-		}
-		nodes = append(nodes, node)
-	}
-	if len(nodes) == 0 {
-		return nil, errors.New("subscription contains no usable outbound configurations")
-	}
-	slog.Info("subscription loaded", "nodes", len(nodes), "skipped", skipped)
-	return nodes, nil
+	workers.Wait()
+	return firstFailure
 }

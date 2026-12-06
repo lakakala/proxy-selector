@@ -1,0 +1,101 @@
+# 完整分流配置示例（参考常见 mihomo 规则结构）。
+# 部署前请替换为实际的订阅链接、服务地址和 VMess UUID。
+data: ./data
+geodata_refresh: 24h
+
+# 使用 MetaCubeX 发布的 Geo 数据文件。
+geodata:
+  geosite: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat
+  geoip: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip-lite.dat
+  asn: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb
+
+outputs:
+  - {key: DIRECT, type: direct}
+  - key: ai_proxy
+    type: vmess
+    options:
+      name: ai-proxy-relay
+      server: "relay.example.com:6001"
+      uuid: "00000000-0000-4000-8000-000000000001"
+      alter_id: 0
+      security: auto
+      transport: tcp
+
+  # 订阅返回明文或 Base64 的节点分享链接，可在订阅源侧按需预筛选节点。
+  - key: provider1
+    type: url
+    options:
+      url: "https://subscription.example.com/provider1"
+      refresh: 20m
+  - key: proxy_auto
+    type: virtual
+    options: {output_key: [provider1]}
+    selection:
+      strategy: lowest_latency
+      options:
+        tolerance: 150ms
+        probe:
+          type: http
+          udp_dns: ""
+          interval: 5m
+          timeout: 5s
+          lazy: true
+          max_failed_times: 5
+          concurrency: 10
+          options:
+            url: "https://www.gstatic.com/generate_204"
+            method: head
+            expected_status: 204
+            unified_delay: true
+  - key: Proxy
+    type: virtual
+    options: {output_key: [proxy_auto]}
+
+  # 这些出口供额外规则引用。各链接返回按对应节点分组预筛选的订阅。
+  - {key: proxy_group_a, type: url, options: {url: "https://subscription.example.com/group-a", refresh: 20m}}
+  - {key: proxy_group_b, type: url, options: {url: "https://subscription.example.com/group-b", refresh: 20m}}
+  - {key: proxy_group_c, type: url, options: {url: "https://subscription.example.com/group-c", refresh: 20m}}
+  - key: proxy_fallback
+    type: virtual
+    options: {output_key: [proxy_group_a, proxy_group_b]}
+    selection:
+      strategy: failover
+      options:
+        probe:
+          type: http
+          udp_dns: ""
+          interval: 5m
+          timeout: 5s
+          lazy: true
+          max_failed_times: 5
+          options:
+            url: "https://www.gstatic.com/generate_204"
+            expected_status: 204
+            unified_delay: true
+
+input_groups:
+  - inputs:
+      - {type: socks5, options: {listen: "127.0.0.1:7890"}}
+      - {type: http, options: {listen: "127.0.0.1:7891"}}
+    routers:
+      - {type: cidr, options: {cidrs: ["203.0.113.10/32"]}, output_key: proxy_auto}
+      - {type: geoip, options: {codes: [lan], no_resolve: true}, output_key: DIRECT}
+      - {type: geosite, options: {groups: [anthropic]}, output_key: ai_proxy}
+      - {type: geosite, options: {groups: [apple]}, output_key: DIRECT}
+      - {type: domain_suffix, options: {domains: [ipinfo.io]}, output_key: ai_proxy}
+      - {type: geosite, options: {groups: [github]}, output_key: Proxy}
+      - {type: geosite, options: {groups: [twitter]}, output_key: Proxy}
+      - {type: geosite, options: {groups: [youtube]}, output_key: Proxy}
+      - {type: geosite, options: {groups: [google]}, output_key: Proxy}
+      - {type: geosite, options: {groups: [telegram]}, output_key: Proxy}
+      - {type: geosite, options: {groups: [netflix]}, output_key: Proxy}
+      - {type: geosite, options: {groups: [bahamut]}, output_key: Proxy}
+      - {type: geosite, options: {groups: [spotify]}, output_key: Proxy}
+      - {type: geosite, options: {groups: [CN]}, output_key: DIRECT}
+      - {type: geosite, options: {groups: ['geolocation-!cn']}, output_key: Proxy}
+      - {type: geoip, options: {codes: [google]}, output_key: Proxy}
+      - {type: geoip, options: {codes: [netflix]}, output_key: Proxy}
+      - {type: geoip, options: {codes: [telegram]}, output_key: Proxy}
+      - {type: geoip, options: {codes: [twitter]}, output_key: Proxy}
+      - {type: geoip, options: {codes: [CN]}, output_key: DIRECT}
+      - {type: all, output_key: Proxy}

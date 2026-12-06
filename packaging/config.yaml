@@ -1,0 +1,31 @@
+# proxy-selector 默认配置
+# 更多配置示例位于 /usr/share/doc/proxy-selector/examples/
+# 修改后执行: sudo systemctl restart proxy-selector
+
+data: /var/lib/proxy-selector
+
+outputs:
+  - key: direct
+    type: direct
+  # 上游代理示例（按需取消注释并在下方 routers 中引用）：
+  # - key: main
+  #   type: url
+  #   options:
+  #     url: "https://subscription.example.com/list"
+  #     refresh: 6h
+  #   selection:
+  #     strategy: sticky
+  #     options:
+  #       ttl: 5m
+
+input_groups:
+  - inputs:
+      - type: socks5
+        options:
+          listen: "127.0.0.1:1080"
+      - type: http
+        options:
+          listen: "127.0.0.1:8080"
+    routers:
+      - type: all
+        output_key: direct

@@ -1,4 +1,4 @@
-// Package subscription loads Shadowsocks and VLESS share links.
+// Package subscription describes upstream nodes and loads share links.
 package subscription
 
 import (
@@ -11,28 +11,35 @@ import (
 const (
 	TypeShadowsocks = "shadowsocks"
 	TypeVLESS       = "vless"
+	TypeSOCKS5      = "socks5"
+	TypeVMess       = "vmess"
 )
 
-// Node is one upstream proxy parsed out of a subscription.
+// Node is the effective configuration of one upstream proxy.
 type Node struct {
 	Name string
 	Type string
 	Host string
 	Port uint16
 
-	// Shadowsocks
+	// Shadowsocks and SOCKS5 credentials.
 	Method   string
+	Username string
 	Password string
 
-	// VLESS
+	// VLESS and VMess protocol and transport settings.
 	UUID        string
 	Flow        string
-	Security    string // "reality", "tls" or "" for none
+	Security    string
 	SNI         string
 	Fingerprint string
 	PublicKey   string
 	ShortID     string
-	Transport   string // only "tcp" is supported
+	Transport   string
+	AlterID     int
+	TLS         bool
+	WSPath      string
+	WSHost      string
 }
 
 func (n Node) Endpoint() string {
@@ -80,6 +87,10 @@ func (n Node) Validate() error {
 		if n.Transport != "" && n.Transport != "tcp" {
 			return fmt.Errorf("subscription: node %q: unsupported transport %q (only tcp)", n.Label(), n.Transport)
 		}
+	case TypeSOCKS5:
+		return n.validateSOCKS5()
+	case TypeVMess:
+		return n.validateVMess()
 	default:
 		return fmt.Errorf("subscription: node %q: unknown type %q", n.Label(), n.Type)
 	}

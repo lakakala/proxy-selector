@@ -1,0 +1,88 @@
+# 嵌套代理（多跳）+ 目标代理测速选择示例。
+# 流量路径：本机 → relay（前置代理）→ exit_auto 测速选出的目标代理 → 目标站点。
+# 链式节点的测速会沿实际前置路径执行；前置订阅更新或健康变化后，会自动重测下游目标代理。
+data: ./data
+
+outputs:
+  - {key: local, type: direct}
+  - {key: drop, type: blackhole}
+
+  # 前置代理（也可改为 type: url 订阅，并为其单独配置 selection 策略）
+  - key: relay
+    type: socks5
+    options:
+      name: relay-node
+      server: "192.0.2.10:1080"
+
+  # 目标代理候选 1：经由 relay 转发
+  - key: exit_a
+    type: socks5
+    detour: relay
+    options:
+      name: exit-a
+      server: "198.51.100.20:1080"
+
+  # 目标代理候选 2：经由 relay 转发
+  - key: exit_b
+    type: vmess
+    detour: relay
+    options:
+      name: exit-b
+      server: "exit-b.example.com:443"
+      uuid: "00000000-0000-4000-8000-000000000001"
+      transport: ws
+      tls: true
+      server_name: "exit-b.example.com"
+      ws_path: "/vmess"
+
+  # 若目标代理来自订阅，也可直接对 url 输出配置 detour 和 selection：
+  # - key: exit_sub
+  #   type: url
+  #   detour: relay
+  #   options:
+  #     url: "https://subscription.example.com/exits"
+  #     refresh: 6h
+  #   selection:
+  #     strategy: lowest_latency
+
+  # 虚拟输出：汇总全部目标代理，通过实际前置路径测速并选择最低延迟的目标代理
+  - key: exit_auto
+    type: virtual
+    options:
+      output_key: [exit_a, exit_b]
+    selection:
+      strategy: lowest_latency
+      options:
+        max_latency: 1500ms         # 仅保留延迟不超过 1500ms 的目标代理（0s 表示不限）
+        tolerance: 100ms            # 仅当更快节点延迟优势超过 100ms 或当前节点失效时才切换
+        probe:
+          type: http
+          udp_dns: "1.1.1.1:53"     # 无需主动 UDP 探测时可设为 ""（UDP 复用 TCP 测速结果）
+          interval: 60s
+          timeout: 5s
+          lazy: false
+          max_failed_times: 5
+          concurrency: 8
+          options:
+            url: "https://www.gstatic.com/generate_204"
+            method: head
+            expected_status: 204
+            unified_delay: true     # 复用连接测第二次纯往返耗时，消除协议握手差异
+
+input_groups:
+  - inputs:
+      - type: socks5
+        options:
+          listen: "127.0.0.1:1080"
+      - type: http
+        options:
+          listen: "127.0.0.1:8080"
+    routers:
+      - type: domain
+        options: {domains: ["blocked.example"]}
+        output_key: drop
+      - type: cidr
+        options: {cidrs: ["192.168.0.0/16"], no_resolve: true}
+        output_key: local
+      - type: all
+        output_key: exit_auto

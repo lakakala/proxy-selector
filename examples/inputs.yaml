@@ -1,0 +1,58 @@
+data: ./data
+
+outputs:
+  - key: main
+    type: url
+    options:
+      url: "https://subscription.example.com/list"
+      refresh: 6h
+    selection:
+      strategy: lowest_latency
+      options:
+        max_latency: 500ms
+        probe: {interval: 30s}
+  - key: local
+    type: socks5
+    options:
+      server: "127.0.0.1:1081"
+  - key: combined
+    type: virtual
+    options: {output_key: [main, local]}
+    selection:
+      strategy: round_robin
+      options: {batch_size: 2}
+
+input_groups:
+  - inputs:
+      - type: socks5
+        options:
+          listen: "127.0.0.1:1080"
+          handshake_timeout: 30s
+          udp_idle_timeout: 2m
+      - type: http
+        options:
+          listen: "127.0.0.1:8080"
+          read_header_timeout: 10s
+    routers:
+      - type: and
+        options:
+          conditions:
+            - {type: protocol, options: {protocols: [udp]}}
+            - {type: port, options: {ports: '53'}}
+            - {type: cidr, options: {cidrs: ["10.0.0.0/8"], no_resolve: true}}
+        output_key: local
+      - type: domain
+        options: {domains: ["example.com"]}
+        output_key: main
+      - type: domain_wildcard
+        options: {patterns: ["*.example.net"]}
+        output_key: main
+      - type: all
+        output_key: combined
+
+  - inputs:
+      - type: http
+        options: {listen: "127.0.0.1:8081"}
+    routers:
+      - type: all
+        output_key: combined

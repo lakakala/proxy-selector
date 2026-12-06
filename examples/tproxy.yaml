@@ -1,0 +1,17 @@
+data: ./data
+
+outputs:
+  - key: main
+    type: socks5
+    options:
+      server: "127.0.0.1:1081"
+
+input_groups:
+  - inputs:
+      - type: tproxy
+        options: {listen: "0.0.0.0:7893"}
+      - type: tproxy
+        options: {listen: "[::]:7893"}
+    routers:
+      - type: all
+        output_key: main

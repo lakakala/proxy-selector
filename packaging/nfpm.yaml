@@ -1,0 +1,68 @@
+name: "proxy-selector"
+arch: "${ARCH}"
+platform: "linux"
+version: "${VERSION}"
+version_schema: semver
+release: "${RELEASE:-1}"
+section: "net"
+priority: "optional"
+maintainer: "${MAINTAINER:-proxy-selector maintainers}"
+homepage: "${HOMEPAGE:-}"
+description: |
+  Multi-protocol proxy router and upstream selector
+  Routes SOCKS5, HTTP, and Linux TPROXY traffic across Shadowsocks, VLESS,
+  VMess, SOCKS5, direct, blackhole, virtual, and multi-hop detour outputs
+  with health probing and GeoSite/GeoIP/ASN rule matching.
+
+depends:
+  - ca-certificates
+
+contents:
+  - src: "${BINARY_PATH}"
+    dst: /usr/bin/proxy-selector
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+
+  - src: packaging/proxy-selector.service
+    dst: /usr/lib/systemd/system/proxy-selector.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+  - dst: /etc/proxy-selector
+    type: dir
+    file_info:
+      mode: 0750
+      owner: root
+      group: proxy-selector
+
+  - src: packaging/config.yaml
+    dst: /etc/proxy-selector/config.yaml
+    type: config|noreplace
+    file_info:
+      mode: 0640
+      owner: root
+      group: proxy-selector
+
+  - dst: /var/lib/proxy-selector
+    type: dir
+    file_info:
+      mode: 0750
+      owner: proxy-selector
+      group: proxy-selector
+
+  - src: examples/*.yaml
+    dst: /usr/share/doc/proxy-selector/examples/
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+scripts:
+  preinstall: packaging/scripts/preinstall.sh
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh
+  postremove: packaging/scripts/postremove.sh

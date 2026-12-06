@@ -1,0 +1,76 @@
+# 使用目标机 probe-server 进行精确延迟、抖动与带宽测速的示例配置。
+# 部署前请先在目标机器启动 probe-server，并替换下方的 server、token 和订阅链接。
+data: ./data
+
+outputs:
+  - key: provider
+    type: url
+    options:
+      url: "https://subscription.example.com/list"
+      refresh: 6h
+
+  # 带宽优先策略：筛选延迟 <= 400ms 且下行带宽 >= 20Mbps 的节点，按实测下行带宽降序选路
+  - key: fast_download
+    type: virtual
+    options: {output_key: [provider]}
+    selection:
+      strategy: highest_bandwidth
+      options:
+        max_latency: 400ms
+        min_bandwidth: "20Mbps"
+        tolerance: "10Mbps"          # 更快节点下行带宽高出当前锁定节点超过 10Mbps 时才切换
+        probe:
+          type: speedtest
+          interval: 5m
+          timeout: 15s               # 须大于 download_duration + upload_duration
+          udp_dns: ""                # 设为 "1.1.1.1:53" 可同时开启主动 UDP DNS 探测
+          lazy: false
+          max_failed_times: 5
+          concurrency: 8             # 阶段 A 并发无负载 RTT 探测 worker 数
+          options:
+            server: "probe.example.com:9090"
+            token: "replace-with-your-secret-token"
+            ping_count: 5            # 5 次 Ping/Pong 采样，以 P50 中位数作为节点主延迟
+            download_bytes: "8MiB"   # 下行测速字节上限（设为 0 可关闭下行测速）
+            download_duration: 3s    # 下行测速时长上限（先触达字节或时长即停）
+            upload_bytes: 0          # 默认 0 关闭上行测速以节省流量；按需设为如 "4MiB"
+            upload_duration: 0s
+            warmup_duration: 200ms   # 剔除 TCP 慢启动预热期，计算稳态带宽
+            bandwidth_concurrency: 1 # 阶段 B 带宽测速互斥并发数，避免争抢本地链路导致失真
+            bandwidth_interval: 10m  # 带宽缓存间隔；间隔内仅做轻量 RTT 探测并复用上次带宽
+
+  # 延迟优先策略 + 最小带宽保底过滤（并保留主动 UDP DNS 探测）
+  - key: low_latency_reliable
+    type: virtual
+    options: {output_key: [provider]}
+    selection:
+      strategy: lowest_latency
+      options:
+        max_latency: 250ms
+        min_bandwidth: "10Mbps"
+        tolerance: 30ms
+        probe:
+          type: speedtest
+          interval: 2m
+          udp_dns: "1.1.1.1:53"
+          options:
+            server: "probe.example.com:9090"
+            token: "replace-with-your-secret-token"
+            ping_count: 5
+            download_bytes: "4MiB"
+            download_duration: 2s
+            warmup_duration: 200ms
+            bandwidth_concurrency: 1
+
+input_groups:
+  - inputs:
+      - type: socks5
+        options: {listen: "127.0.0.1:1080"}
+      - type: http
+        options: {listen: "127.0.0.1:8080"}
+    routers:
+      - type: domain_suffix
+        options: {domains: ["game.example.com"]}
+        output_key: low_latency_reliable
+      - type: all
+        output_key: fast_download

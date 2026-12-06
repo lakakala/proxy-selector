@@ -1,22 +1,253 @@
 package config
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"proxy-selector/internal/httpproxy"
+	"proxy-selector/internal/socks5"
+	"proxy-selector/internal/subscription"
+	"proxy-selector/internal/tproxy"
 )
 
-func TestDefaultConfig(t *testing.T) {
-	config, err := Parse([]byte("subscription:\n  url: nodes.txt\n"))
+func parseTestConfig(body []byte) (Config, error) {
+	return Parse(append([]byte("data: ./data\n"), body...))
+}
+
+func TestDataDirectoryIsRequired(t *testing.T) {
+	for _, value := range []string{"", "data: null\n", "data: ''\n", "data: '   '\n", "data: 42\n", "data: [files]\n"} {
+		t.Run(value, func(t *testing.T) {
+			_, err := Parse([]byte(value + "outputs: [{type: direct}]\n"))
+			if err == nil || !strings.Contains(err.Error(), "data must specify") {
+				t.Fatalf("config error = %v", err)
+			}
+		})
+	}
+}
+
+func TestAbsoluteDataDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "storage")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, fmt.Appendf(nil, "data: %q\noutputs: [{type: direct}]\n", dir), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.StrategyName != "sticky" || config.Strategy == nil {
-		t.Fatalf("expected an active sticky strategy, got %q", config.StrategyName)
+	if cfg.DataDir != dir {
+		t.Fatalf("data directory = %q, want %q", cfg.DataDir, dir)
 	}
-	if config.Subscription.Refresh != 6*time.Hour || config.SOCKS5.Listen != "127.0.0.1:1080" {
+}
+
+func TestDefaultConfig(t *testing.T) {
+	config, err := parseTestConfig([]byte("subscription:\n  url: https://example.test/nodes\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(config.InputGroups) != 1 {
+		t.Fatalf("got %d input groups, want one", len(config.InputGroups))
+	}
+	group := config.InputGroups[0]
+	if len(config.Outputs) != 1 || config.Outputs[0].Subscription.Refresh != 6*time.Hour ||
+		config.Outputs[0].Selection != nil || !slices.Equal(group.Routers.OutputIndices(), []int{0}) || len(group.Inputs) != 1 ||
+		group.Inputs[0].Type != "socks5" || group.Inputs[0].Options != socks5.DefaultConfig() {
 		t.Fatal("unexpected subscription or listener defaults")
+	}
+}
+
+func TestInputAndOutputConfigurations(t *testing.T) {
+	cfg, err := parseTestConfig([]byte(`
+inputs:
+  - type: socks5
+    options: {listen: '127.0.0.1:9000', username: client, password: listener-secret}
+outputs:
+  - type: socks5
+    options: {name: fixed, server: '127.0.0.1:10080', username: fixture, password: 00123}
+  - type: url
+    options: {url: 'https://example.test/feed', refresh: 10m}
+  - type: vmess
+    options:
+      server: "vmess.example.com:443"
+      uuid: "00000000-0000-4000-8000-000000000001"
+      tls: true
+      transport: ws
+  - type: url
+    options: {url: https://example.test/nodes}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := socks5.DefaultConfig()
+	listener.Listen = "127.0.0.1:9000"
+	listener.Username = "client"
+	listener.Password = "listener-secret"
+	group := cfg.InputGroups[0]
+	if len(group.Inputs) != 1 || group.Inputs[0].Type != "socks5" || group.Inputs[0].Options != listener {
+		t.Fatal("SOCKS5 input did not retain its listener configuration")
+	}
+	if len(cfg.Outputs) != 5 {
+		t.Fatalf("got %d outputs, want four sources and the implicit virtual output", len(cfg.Outputs))
+	}
+	if !slices.Equal(group.Routers.OutputIndices(), []int{4}) || !slices.Equal(cfg.Outputs[4].References, []int{0, 1, 2, 3}) {
+		t.Fatalf("implicit route = %v, output sources = %v", group.Routers.OutputIndices(), cfg.Outputs[4].References)
+	}
+	socks := cfg.Outputs[0].Node
+	if socks.Type != subscription.TypeSOCKS5 || socks.Name != "fixed" || socks.Port != 10080 || socks.Password != "00123" {
+		t.Fatal("SOCKS5 options did not survive configuration decoding")
+	}
+	if cfg.Outputs[1].Subscription.Refresh != 10*time.Minute || cfg.Outputs[3].Subscription.Refresh != 6*time.Hour {
+		t.Fatal("subscription intervals were not decoded independently")
+	}
+	vmess := cfg.Outputs[2].Node
+	if vmess.Type != subscription.TypeVMess || !vmess.TLS || vmess.SNI != "vmess.example.com" ||
+		vmess.Transport != "ws" || vmess.WSPath != "/" || vmess.WSHost != "vmess.example.com:443" ||
+		vmess.Security != "auto" || vmess.AlterID != 0 {
+		t.Fatal("VMess options and defaults were not applied")
+	}
+}
+
+func TestStaticOnlyOutputConfiguration(t *testing.T) {
+	cfg, err := parseTestConfig([]byte(`
+outputs:
+  - type: vmess
+    options:
+      server: "vmess.example.com:1080"
+      uuid: "00000000-0000-4000-8000-000000000001"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Outputs) != 1 || cfg.Outputs[0].Node.Transport != "tcp" || cfg.Outputs[0].Node.TLS {
+		t.Fatal("static VMess output did not get its TCP defaults")
+	}
+}
+
+func TestRejectInvalidOutputs(t *testing.T) {
+	const vmess = "server: 'example.com:443', uuid: '00000000-0000-4000-8000-000000000001'"
+	for _, test := range []struct{ body, errorText string }{
+		{"outputs: []", "outputs must be a non-empty list"},
+		{"outputs: null", "outputs must be a non-empty list"},
+		{"outputs: [null]", "output type"},
+		{"outputs: [{type: unknown}]", "unknown output type"},
+		{"outputs: [{type: http}]", "unknown output type \"http\""},
+		{"outputs: [{type: url, options: {url: https://example.test/nodes, refresh: 0s}}]", "refresh"},
+		{"outputs: [{type: url, options: {url: https://example.test/nodes, extra: true}}]", "extra"},
+		{"outputs: [{type: url, options: {url: ./nodes.txt}}]", "subscription.url must be an HTTP(S) URL"},
+		{"subscription: {url: file:///tmp/nodes.txt}", "subscription.url must be an HTTP(S) URL"},
+		{"outputs: [{type: socks5, options: {server: '127.0.0.1:0'}}]", "invalid port"},
+		{"outputs: [{type: socks5, options: {server: '127.0.0.1:1080', username: fixture}}]", "password"},
+		{"outputs: [{type: socks5, options: {server: '127.0.0.1:1080', refresh: 1s}}]", "refresh"},
+		{"outputs: [{type: socks5, options: {listen: '127.0.0.1:1080'}}]", "field listen"},
+		{"outputs: [{type: vmess, options: {server: 'example.com:443', uuid: invalid}}]", "valid UUID"},
+		{"outputs: [{type: vmess, options: {" + vmess + ", transport: grpc}}]", "transport"},
+		{"outputs: [{type: vmess, options: {" + vmess + ", ws_path: '/wire'}}]", "ws_path"},
+		{"outputs: [{type: vmess, options: {" + vmess + ", security: unknown}}]", "security"},
+		{"outputs: [{type: url, options: {url: https://example.test/nodes}}]\nsubscription: {url: https://example.test/old}", "outputs and top-level subscription cannot both be configured"},
+	} {
+		t.Run(test.errorText, func(t *testing.T) {
+			_, err := parseTestConfig([]byte(test.body))
+			if err == nil || !strings.Contains(err.Error(), test.errorText) {
+				t.Fatalf("error = %v, want %q", err, test.errorText)
+			}
+		})
+	}
+}
+
+func TestLegacyListKeysRequireMigration(t *testing.T) {
+	_, err := parseTestConfig([]byte("inputs: [{type: url, options: {url: https://example.test/nodes}}]\noutputs: [{type: http}]\n"))
+	if err == nil || !strings.Contains(err.Error(), "unknown input type \"url\"") {
+		t.Fatalf("legacy list configuration error = %v", err)
+	}
+}
+
+func TestInputConfigurations(t *testing.T) {
+	cfg, err := parseTestConfig([]byte(`
+subscription: {url: https://example.test/nodes}
+inputs:
+  - type: http
+    options: &http_options
+      listen: 127.0.0.1:0
+      username: proxy
+      password: 00123
+      read_header_timeout: 2s
+  - type: socks5
+    options: {handshake_timeout: 1s, udp_idle_timeout: 3s}
+  - type: http
+    options:
+      <<: *http_options
+      read_header_timeout: 20s
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := cfg.InputGroups[0].Inputs
+	if len(inputs) != 3 {
+		t.Fatalf("got %d inputs, want 3", len(inputs))
+	}
+	first := inputs[0].Options.(httpproxy.Config)
+	last := inputs[2].Options.(httpproxy.Config)
+	socks := inputs[1].Options.(socks5.Config)
+	if first.Listen != "127.0.0.1:0" || first.Username != "proxy" || first.Password != "00123" || first.ReadHeaderTimeout != 2*time.Second {
+		t.Fatal("first HTTP input did not retain its own settings")
+	}
+	if socks.Listen != "127.0.0.1:1080" || socks.HandshakeTimeout != time.Second || socks.UDPIdleTimeout != 3*time.Second {
+		t.Fatal("SOCKS5 input did not retain its own settings")
+	}
+	if last.Username != first.Username || last.Password != first.Password || last.ReadHeaderTimeout != 20*time.Second {
+		t.Fatal("second HTTP input did not inherit and override the anchored settings")
+	}
+}
+
+func TestLegacySOCKS5Configuration(t *testing.T) {
+	cfg, err := parseTestConfig([]byte("outputs: [{type: url, options: {url: https://example.test/nodes}}]\nsocks5: {listen: '127.0.0.1:9000', username: proxy, password: 00123}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := socks5.DefaultConfig()
+	want.Listen = "127.0.0.1:9000"
+	want.Username = "proxy"
+	want.Password = "00123"
+	inputs := cfg.InputGroups[0].Inputs
+	if len(inputs) != 1 || inputs[0].Options != want {
+		t.Fatal("legacy SOCKS5 settings were not preserved")
+	}
+}
+
+func TestHTTPInputDefaults(t *testing.T) {
+	cfg, err := parseTestConfig([]byte("subscription: {url: https://example.test/nodes}\ninputs: [{type: http}]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := cfg.InputGroups[0].Inputs
+	if len(inputs) != 1 || inputs[0].Options != httpproxy.DefaultConfig() {
+		t.Fatal("unexpected HTTP input defaults")
+	}
+}
+
+func TestTPROXYInputOptions(t *testing.T) {
+	cfg, err := parseTestConfig([]byte(`
+outputs: [{key: main, type: url, options: {url: https://example.test/nodes}}]
+input_groups:
+  - inputs:
+      - {type: tproxy, options: {listen: '0.0.0.0:7893'}}
+      - {type: tproxy, options: {listen: '[::]:7893', network: udp, udp_idle_timeout: 1m}}
+    routers: [{type: all, output_key: main}]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := cfg.InputGroups[0].Inputs
+	v4 := tproxy.DefaultConfig()
+	v4.Listen = "0.0.0.0:7893"
+	v6 := tproxy.Config{Listen: "[::]:7893", Network: "udp", UDPIdleTimeout: time.Minute}
+	if len(inputs) != 2 || inputs[0].Options != v4 || inputs[1].Options != v6 {
+		t.Fatalf("unexpected TPROXY inputs: %+v", inputs)
 	}
 }
 
@@ -28,56 +259,287 @@ func TestStrategyOptions(t *testing.T) {
 		"failover":       "failback_delay: 15s",
 	} {
 		t.Run(name, func(t *testing.T) {
-			raw := "subscription:\n  url: file:///tmp/nodes.txt\nselection:\n  strategy: " + name +
-				"\n  options:\n    " + option + "\n    probe:\n      interval: 30s\n      udp_dns: '[::1]:53'\n"
-			config, err := Parse([]byte(raw))
-			if err != nil || config.StrategyName != name || config.Strategy == nil {
-				t.Fatalf("strategy = %q, error = %v", config.StrategyName, err)
+			raw := "outputs:\n  - type: url\n    options: {url: 'https://example.test/nodes'}\n    selection:\n      strategy: " + name +
+				"\n      options:\n        " + option + "\n        probe:\n          interval: 30s\n          udp_dns: '[::1]:53'\n"
+			cfg, err := parseTestConfig([]byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			selection := cfg.Outputs[0].Selection
+			if selection == nil || selection.Name != name || selection.Stage == nil {
+				t.Fatalf("strategy = %+v, want an active %s", selection, name)
 			}
 		})
 	}
 }
 
 func TestExampleConfigs(t *testing.T) {
-	for _, name := range []string{"sticky", "lowest_latency", "round_robin", "failover"} {
+	for name, wantStrategies := range map[string][]string{
+		"sticky": {"sticky"}, "lowest_latency": {"lowest_latency"}, "round_robin": {"round_robin"},
+		"failover": {"failover"}, "outputs": {"sticky"}, "inputs": {"lowest_latency", "round_robin"},
+		"mihomo": {"lowest_latency", "failover"}, "detour_lowest_latency": {"lowest_latency"},
+		"speedtest": {"highest_bandwidth", "lowest_latency"},
+		"tproxy": nil, "detour": nil, "geodata": nil,
+	} {
 		t.Run(name, func(t *testing.T) {
 			cfg, err := Load(filepath.Join("..", "..", "examples", name+".yaml"))
-			if err != nil || cfg.StrategyName != name {
-				t.Fatalf("strategy = %q, error = %v", cfg.StrategyName, err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for _, output := range cfg.Outputs {
+				if output.Selection != nil {
+					names = append(names, output.Selection.Name)
+				}
+			}
+			if !slices.Equal(names, wantStrategies) {
+				t.Fatalf("output strategies = %v, want %v", names, wantStrategies)
 			}
 		})
 	}
 }
 
+func TestMihomoProbeOptions(t *testing.T) {
+	raw := `
+outputs:
+  - key: main
+    type: url
+    options: {url: 'https://example.test/nodes'}
+    selection:
+      strategy: lowest_latency
+      options:
+        max_latency: 500ms
+        tolerance: 150ms
+        probe:
+          type: http
+          interval: 0s
+          timeout: 3s
+          udp_dns: ''
+          lazy: true
+          max_failed_times: 0
+          concurrency: 12
+          options:
+            url: 'https://www.gstatic.com/generate_204'
+            method: head
+            expected_status: 204
+            unified_delay: true
+  - key: fallback
+    type: virtual
+    options: {output_key: [main]}
+    selection:
+      strategy: failover
+      options:
+        probe:
+          type: http
+          max_failed_times: 3
+          options:
+            expected_status: '200/302/400-503'
+input_groups:
+  - inputs: [{type: socks5}]
+    routers: [{type: all, output_key: fallback}]
+`
+	cfg, err := parseTestConfig([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Outputs[0].Selection == nil || cfg.Outputs[1].Selection == nil {
+		t.Fatal("expected parsed mihomo-aligned selections")
+	}
+}
+
+func TestSpeedtestProbeAndHighestBandwidthConfig(t *testing.T) {
+	raw := `
+outputs:
+  - key: main
+    type: url
+    options: {url: 'https://example.test/nodes'}
+    selection:
+      strategy: highest_bandwidth
+      options:
+        max_latency: 300ms
+        min_bandwidth: '25Mbps'
+        tolerance: '5Mbps'
+        probe:
+          type: speedtest
+          interval: 5m
+          udp_dns: '1.1.1.1:53'
+          concurrency: 6
+          options:
+            server: 'probe.example.com:9090'
+            token: 'secret-token'
+            ping_count: 5
+            download_bytes: '8MiB'
+            download_duration: 3s
+            upload_bytes: '2MiB'
+            upload_duration: 2s
+            warmup_duration: 200ms
+            bandwidth_concurrency: 1
+            bandwidth_interval: 10m
+  - key: rtt_only
+    type: virtual
+    options: {output_key: [main]}
+    selection:
+      strategy: lowest_latency
+      options:
+        max_latency: 200ms
+        probe:
+          type: speedtest
+          timeout: 2s
+          options:
+            server: 'probe.example.com:9090'
+            token: 'secret-token'
+            download_bytes: 0
+input_groups:
+  - inputs: [{type: socks5}]
+    routers: [{type: all, output_key: rtt_only}]
+`
+	cfg, err := parseTestConfig([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Outputs[0].Selection == nil || cfg.Outputs[0].Selection.Name != "highest_bandwidth" {
+		t.Fatalf("unexpected primary selection: %+v", cfg.Outputs[0].Selection)
+	}
+	if cfg.Outputs[1].Selection == nil || cfg.Outputs[1].Selection.Name != "lowest_latency" {
+		t.Fatalf("unexpected secondary selection: %+v", cfg.Outputs[1].Selection)
+	}
+}
+
+func TestRejectInvalidOutputSelections(t *testing.T) {
+	for _, test := range []struct{ selection, want string }{
+		{"[{strategy: sticky}]", "cannot unmarshal !!seq"},
+		{"[{strategy: sticky}, {strategy: failover}]", "cannot unmarshal !!seq"},
+		{"[]", "cannot unmarshal !!seq"},
+		{"{strategy: unknown}", "selection.strategy"},
+		{"{strategy: failover, options: {ttl: 2m}}", "ttl"},
+		{"{strategy: round_robin, options: {batch_size: 0}}", "batch_size"},
+		{"{strategy: round_robin, options: {batch_size: 1.5}}", "batch_size"},
+		{"{strategy: round_robin, options: {batch_size: -1}}", "batch_size"},
+		{"{strategy: lowest_latency, options: {max_latency: -1s}}", "max_latency"},
+		{"{strategy: lowest_latency, options: {tolerance: -1ms}}", "tolerance"},
+		{"{strategy: failover, options: {failback_delay: -1s}}", "failback_delay"},
+		{"{options: {ttl: 0s}}", "ttl"},
+		{"{options: {probe: {interval: -1s}}}", "probe"},
+		{"{options: {probe: {timeout: -1s}}}", "probe"},
+		{"{options: {probe: {type: unknown}}}", "probe.type"},
+		{"{options: {probe: {type: ''}}}", "probe.type"},
+		{"{options: {probe: {tcp_url: 'https://example.test'}}}", "tcp_url"},
+		{"{options: {probe: {method: head}}}", "method"},
+		{"{options: {probe: {expected_status: 204}}}", "expected_status"},
+		{"{options: {probe: {unified_delay: true}}}", "unified_delay"},
+		{"{options: {probe: {type: http, options: {url: file:///tmp/probe}}}}", "url"},
+		{"{options: {probe: {type: http, options: {method: post}}}}", "method"},
+		{"{options: {probe: {type: http, options: {expected_status: ''}}}}", "expected_status"},
+		{"{options: {probe: {type: http, options: {expected_status: 99}}}}", "expected_status"},
+		{"{options: {probe: {type: http, options: {expected_status: '300-200'}}}}", "expected_status"},
+		{"{options: {probe: {type: http, options: {expected_status: [200]}}}}", "expected_status"},
+		{"{options: {probe: {type: http, options: {server: '1.2.3.4:9090'}}}}", "server"},
+		{"{options: {probe: {type: speedtest, options: {url: 'https://example.test'}}}}", "url"},
+		{"{options: {probe: {type: speedtest, options: {token: secret}}}}", "server"},
+		{"{options: {probe: {type: speedtest, options: {server: '1.2.3.4:9090'}}}}", "token"},
+		{"{options: {probe: {type: speedtest, options: {server: '1.2.3.4:9090', token: '   '}}}}", "token"},
+		{"{options: {probe: {type: speedtest, options: {server: '1.2.3.4:9090', token: secret, ping_count: 0}}}}", "ping_count"},
+		{"{options: {probe: {type: speedtest, options: {server: '1.2.3.4:9090', token: secret, bandwidth_concurrency: 0}}}}", "bandwidth_concurrency"},
+		{"{options: {probe: {type: speedtest, timeout: 2s, options: {server: '1.2.3.4:9090', token: secret, download_duration: 3s}}}}", "timeout"},
+		{"{strategy: highest_bandwidth, options: {probe: {type: http}}}", "highest_bandwidth"},
+		{"{strategy: highest_bandwidth, options: {probe: {type: speedtest, options: {server: '1.2.3.4:9090', token: secret, download_bytes: 0}}}}", "highest_bandwidth"},
+		{"{strategy: lowest_latency, options: {min_bandwidth: '10Mbps', probe: {type: http}}}", "min_bandwidth"},
+		{"{strategy: lowest_latency, options: {min_bandwidth: '-5Mbps'}}", "nonnegative"},
+		{"{options: {probe: {udp_dns: 1.1.1.1}}}", "udp_dns"},
+		{"{options: {probe: {udp_dns: '   '}}}", "udp_dns"},
+		{"{options: {probe: {max_failed_times: -1}}}", "max_failed_times"},
+		{"{options: {probe: {concurrency: 0}}}", "concurrency"},
+		{"{options: {probe: {concurrency: -2}}}", "concurrency"},
+		{"{options: {probe: {period: 30s}}}", "period"},
+	} {
+		t.Run(test.selection, func(t *testing.T) {
+			_, err := parseTestConfig([]byte("outputs: [{type: url, options: {url: https://example.test/nodes}, selection: " + test.selection + "}]\n"))
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestNonLoopbackListenersWithoutAuth(t *testing.T) {
+	cfg, err := parseTestConfig([]byte(`
+subscription: {url: https://example.test/nodes}
+inputs:
+  - type: socks5
+    options: {listen: '0.0.0.0:1080'}
+  - type: http
+    options: {listen: '0.0.0.0:8080'}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := cfg.InputGroups[0].Inputs
+	if len(inputs) != 2 {
+		t.Fatalf("got %d inputs, want 2", len(inputs))
+	}
+	if got := inputs[0].Options.(socks5.Config); got.Listen != "0.0.0.0:1080" || got.Username != "" || got.Password != "" {
+		t.Fatalf("unexpected socks5 options: %+v", got)
+	}
+	if got := inputs[1].Options.(httpproxy.Config); got.Listen != "0.0.0.0:8080" || got.Username != "" || got.Password != "" {
+		t.Fatalf("unexpected http options: %+v", got)
+	}
+}
+
 func TestRejectInvalidConfig(t *testing.T) {
-	cases := []struct {
-		addition string
-		errorKey string
-	}{
-		{"selection: {strategy: unknown}", "selection.strategy"},
-		{"selection: {strategy: failover, options: {ttl: 2m}}", "ttl"},
-		{"selection: {strategy: round_robin, options: {batch_size: 0}}", "batch_size"},
-		{"selection: {strategy: round_robin, options: {batch_size: 1.5}}", "batch_size"},
-		{"selection: {strategy: round_robin, options: {batch_size: -1}}", "batch_size"},
-		{"selection: {strategy: lowest_latency, options: {max_latency: -1s}}", "max_latency"},
-		{"selection: {strategy: failover, options: {failback_delay: -1s}}", "failback_delay"},
-		{"selection: {options: {ttl: 0s}}", "ttl"},
-		{"selection: {options: {probe: {interval: 0s}}}", "probe"},
-		{"selection: {options: {probe: {timeout: -1s}}}", "probe"},
-		{"selection: {options: {probe: {tcp_url: file:///tmp/probe}}}", "tcp_url"},
-		{"selection: {options: {probe: {udp_dns: 1.1.1.1}}}", "udp_dns"},
-		{"selection: {options: {probe: {period: 30s}}}", "period"},
+	cases := []struct{ addition, errorKey string }{
+		{"selection: {strategy: failover}", "top-level selection has moved to outputs[].selection"},
+		{"selection: null", "top-level selection has moved to outputs[].selection"},
 		{"probe: {timeout: 1s}", "probe"},
-		{"socks5: {listen: '0.0.0.0:1080'}", "non-loopback"},
 		{"socks5: {username: alice}", "socks5.password"},
-		{"---\nsubscription: {url: another.txt}", "single YAML document"},
+		{"inputs: [{type: 'unknown'}]", "unknown input type"},
+		{"inputs: []", "inputs must be a non-empty list"},
+		{"inputs: null", "inputs must be a non-empty list"},
+		{"inputs: [null]", "input type"},
+		{"inputs: [{type: http, other: 1}]", "field other"},
+		{"inputs: [{type: http, options: {udp_idle_timeout: 3s}}]", "udp_idle_timeout"},
+		{"inputs: [{type: socks5, options: {read_header_timeout: 3s}}]", "read_header_timeout"},
+		{"inputs: [{type: socks5, options: {server: '127.0.0.1:1080'}}]", "field server"},
+		{"inputs: [{type: http, options: {read_header_timeout: 0s}}]", "read_header_timeout"},
+		{"inputs: [{type: socks5, options: {handshake_timeout: 0s}}]", "handshake_timeout"},
+		{"inputs: [{type: socks5, options: {udp_idle_timeout: -1s}}]", "udp_idle_timeout"},
+		{"inputs: [{type: http, options: {listen: 'localhost:bogus'}}]", "numeric port"},
+		{"inputs: [{type: http, options: {username: 'user:name', password: pass}}]", "http.username"},
+		{"inputs: [{type: http, options: {username: alice}}]", "http.password"},
+		{"inputs: [{type: tproxy}]", "tproxy.listen"},
+		{"inputs: [{type: tproxy, options: {listen: 'localhost:7893'}}]", "tproxy.listen"},
+		{"inputs: [{type: tproxy, options: {listen: '[::]:0'}}]", "tproxy.listen"},
+		{"inputs: [{type: tproxy, options: {listen: '0.0.0.0:7893', network: both}}]", "tproxy.network"},
+		{"inputs: [{type: tproxy, options: {listen: '0.0.0.0:7893', udp_idle_timeout: 0s}}]", "tproxy.udp_idle_timeout"},
+		{"inputs: [{type: tproxy, options: {listen: '0.0.0.0:7893', username: a}}]", "field username"},
+		{"inputs: [{type: http}]\nsocks5: {}", "inputs and top-level socks5 cannot both be configured"},
+		{"---\nsubscription: {url: https://example.test/another}", "single YAML document"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.addition, func(t *testing.T) {
-			_, err := Parse([]byte("subscription: {url: nodes.txt}\n" + tc.addition + "\n"))
+			_, err := parseTestConfig([]byte("subscription: {url: https://example.test/nodes}\n" + tc.addition + "\n"))
 			if err == nil || !strings.Contains(err.Error(), tc.errorKey) {
 				t.Fatalf("error = %v, want %q", err, tc.errorKey)
 			}
 		})
+	}
+}
+
+func TestPackagingDefaultConfig(t *testing.T) {
+	cfg, err := Load(filepath.Join("..", "..", "packaging", "config.yaml"))
+	if err != nil {
+		t.Fatalf("Load(packaging/config.yaml) error = %v", err)
+	}
+	if cfg.DataDir != "/var/lib/proxy-selector" {
+		t.Fatalf("DataDir = %q, want %q", cfg.DataDir, "/var/lib/proxy-selector")
+	}
+	if len(cfg.Outputs) != 1 || cfg.Outputs[0].Type != OutputDirect || cfg.Outputs[0].Key != "direct" {
+		t.Fatalf("Outputs = %+v, want single direct output", cfg.Outputs)
+	}
+	if len(cfg.InputGroups) != 1 || len(cfg.InputGroups[0].Inputs) != 2 {
+		t.Fatalf("InputGroups = %+v, want 1 group with 2 inputs", cfg.InputGroups)
+	}
+	gotTypes := []string{cfg.InputGroups[0].Inputs[0].Type, cfg.InputGroups[0].Inputs[1].Type}
+	if !slices.Equal(gotTypes, []string{"socks5", "http"}) {
+		t.Fatalf("input types = %v, want [socks5 http]", gotTypes)
 	}
 }
