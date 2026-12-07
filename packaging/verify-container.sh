@@ -40,11 +40,9 @@ echo "==> Verifying SHA256SUMS in ${OUT_DIR}"
 (cd "$OUT_DIR" && sha256sum -c SHA256SUMS)
 
 apt_update_resilient() {
-    if apt-get update; then
-        return 0
-    fi
     if [[ "$DISTRO" == "debian11" ]]; then
-        echo "==> Switching Debian 11 apt sources to archive.debian.org"
+        echo "==> Configuring Debian 11 apt sources to archive.debian.org"
+        rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources
         cat >/etc/apt/sources.list <<'EOF'
 deb http://archive.debian.org/debian bullseye main
 deb http://archive.debian.org/debian-security bullseye-security main
@@ -53,7 +51,7 @@ EOF
         apt-get -o Acquire::Check-Valid-Until=false update
         return 0
     fi
-    return 1
+    apt-get update
 }
 
 ensure_file_cmd() {
@@ -153,14 +151,18 @@ if [[ "$PACKAGER" == "deb" ]]; then
     done
 
     echo "==> Installing and smoke testing proxy-selector deb on ${DISTRO}/${ARCH}"
-    apt-get install -y --no-install-recommends "${ps_debs[0]}"
+    apt-get install -y --no-install-recommends \
+        -o "Dpkg::Options::=--path-include=/usr/share/doc/proxy-selector/*" \
+        "${ps_debs[0]}"
     verify_installed_proxy_selector
     echo "# preserved-check" >> /etc/proxy-selector/config.yaml
     apt-get remove -y proxy-selector
     test -f /etc/proxy-selector/config.yaml
 
     echo "==> Installing and smoke testing probe-server deb on ${DISTRO}/${ARCH}"
-    apt-get install -y --no-install-recommends "${probe_debs[0]}"
+    apt-get install -y --no-install-recommends \
+        -o "Dpkg::Options::=--path-include=/usr/share/doc/probe-server/*" \
+        "${probe_debs[0]}"
     verify_installed_probe_server
     echo "# preserved-check" >> /etc/probe-server/config.yaml
     apt-get remove -y probe-server
