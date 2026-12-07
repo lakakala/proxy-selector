@@ -9,6 +9,7 @@ import (
 	"proxy-selector/internal/httpproxy"
 	"proxy-selector/internal/input"
 	"proxy-selector/internal/socks5"
+	"proxy-selector/internal/tcpforward"
 	"proxy-selector/internal/tproxy"
 )
 
@@ -43,6 +44,8 @@ func (file *inputFile) UnmarshalYAML(decode func(any) error) error {
 		file.entry, err = decodeInput(decode, httpproxy.DefaultConfig())
 	case "tproxy":
 		file.entry, err = decodeInput(decode, tproxy.DefaultConfig())
+	case "tcp_forward":
+		file.entry, err = decodeInput(decode, tcpforward.DefaultConfig())
 	default:
 		return fmt.Errorf("unknown input type %q", header.Type)
 	}

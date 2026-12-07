@@ -10,9 +10,9 @@ maintainer: "${MAINTAINER:-proxy-selector maintainers}"
 homepage: "${HOMEPAGE:-}"
 description: |
   Multi-protocol proxy router and upstream selector
-  Routes SOCKS5, HTTP, and Linux TPROXY traffic across Shadowsocks, VLESS,
-  VMess, SOCKS5, direct, blackhole, virtual, and multi-hop detour outputs
-  with health probing and GeoSite/GeoIP/ASN rule matching.
+  Routes SOCKS5, HTTP, TCP port forwarding, and Linux TPROXY traffic across
+  Shadowsocks, VLESS, VMess, SOCKS5, direct, blackhole, virtual, and multi-hop
+  detour outputs with health probing and GeoSite/GeoIP/ASN rule matching.
 
 depends:
   - ca-certificates

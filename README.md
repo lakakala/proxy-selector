@@ -1,6 +1,6 @@
 # proxy-selector
 
-`proxy-selector` 为 SOCKS5、HTTP 和 Linux TPROXY 请求匹配出口，再由出口策略筛选候选节点。支持 Shadowsocks、VLESS、SOCKS5 和 VMess 上游、多跳转发、直连、黑洞和虚拟输出。
+`proxy-selector` 为 SOCKS5、HTTP、TCP 端口转发和 Linux TPROXY 请求匹配出口，再由出口策略筛选候选节点。支持 Shadowsocks、VLESS、SOCKS5 和 VMess 上游、多跳转发、直连、黑洞和虚拟输出。
 
 ## 运行
 
@@ -64,6 +64,7 @@ VMess 的 `server_name` 用于 TLS 校验，默认取服务器主机名。WebSoc
 | --- | --- | --- |
 | `socks5` | TCP CONNECT、UDP ASSOCIATE | `handshake_timeout` 默认 `30s`，`udp_idle_timeout` 默认 `2m` |
 | `http` | HTTP/1.1 正向代理，HTTPS 通过 CONNECT 隧道转发 | `read_header_timeout` 默认 `10s` |
+| `tcp_forward` | 本地 TCP 端口转发至指定目标服务器端口（仅支持 TCP） | `listen` 与 `target` 均必填，格式为 `host:port`（`target` 支持域名、IPv4 和 IPv6，端口须为 `1-65535`）。 [TCP 端口转发示例](examples/tcp_forward.yaml) |
 | `tproxy` | Linux 透明 TCP 和 UDP | `network` 可选 `tcp` 或 `udp`，省略时同时监听。`udp_idle_timeout` 默认 `2m`。 |
 
 SOCKS5 和 HTTP 可以逐入口配置 `listen`、`username` 和 `password`。HTTP 使用代理 Basic 认证，SOCKS5 使用用户名密码协商。对其他机器开放这些入口时建议填写用户名和密码。
