@@ -95,19 +95,18 @@ esac
 verify_dir="$(mktemp -d)"
 trap 'rm -rf "$verify_dir"' EXIT
 
-echo "==> Verifying standalone tarballs for ${DISTRO}/${ARCH}"
-for pkg in proxy-selector probe-server; do
-    tarball="${OUT_DIR}/${pkg}_${VERSION}_${DISTRO}_${ARCH}.tar.gz"
-    test -f "$tarball"
-    extract_dir="${verify_dir}/tar-${pkg}"
-    mkdir -p "$extract_dir"
-    tar -xzf "$tarball" -C "$extract_dir"
-    verify_elf "${extract_dir}/${pkg}"
-    test "$("${extract_dir}/${pkg}" -version)" = "$VERSION"
-done
-test -f "${verify_dir}/tar-proxy-selector/examples/speedtest.yaml"
-test -f "${verify_dir}/tar-proxy-selector/examples/mixed_vmess.yaml"
-test -f "${verify_dir}/tar-probe-server/examples/probe-server.yaml"
+echo "==> Verifying standalone tarball for ${DISTRO}/${ARCH}"
+tarball="${OUT_DIR}/proxy-selector_${VERSION}_${DISTRO}_${ARCH}.tar.gz"
+test -f "$tarball"
+extract_dir="${verify_dir}/tar-proxy-selector"
+mkdir -p "$extract_dir"
+tar -xzf "$tarball" -C "$extract_dir"
+verify_elf "${extract_dir}/proxy-selector"
+test "$("${extract_dir}/proxy-selector" -version)" = "$VERSION"
+test -f "${extract_dir}/examples/speedtest.yaml"
+test -f "${extract_dir}/examples/probe_server.yaml"
+test -f "${extract_dir}/examples/mixed_vmess.yaml"
+test -f "${extract_dir}/examples/tcp_forward.yaml"
 
 verify_installed_proxy_selector() {
     verify_elf /usr/bin/proxy-selector
@@ -120,35 +119,18 @@ verify_installed_proxy_selector() {
     test "$(stat -c '%U:%G %a' /var/lib/proxy-selector)" = "proxy-selector:proxy-selector 750"
     test -f /usr/share/doc/proxy-selector/examples/outputs.yaml
     test -f /usr/share/doc/proxy-selector/examples/speedtest.yaml
+    test -f /usr/share/doc/proxy-selector/examples/probe_server.yaml
     test -f /usr/share/doc/proxy-selector/examples/mixed_vmess.yaml
-}
-
-verify_installed_probe_server() {
-    verify_elf /usr/bin/probe-server
-    test "$(/usr/bin/probe-server -version)" = "$VERSION"
-    id probe-server
-    test "$(stat -c '%U:%G %a' /usr/bin/probe-server)" = "root:root 755"
-    test "$(stat -c '%U:%G %a' /usr/lib/systemd/system/probe-server.service)" = "root:root 644"
-    test "$(stat -c '%U:%G %a' /etc/probe-server)" = "root:probe-server 750"
-    test "$(stat -c '%U:%G %a' /etc/probe-server/config.yaml)" = "root:probe-server 640"
-    test -f /usr/share/doc/probe-server/examples/probe-server.yaml
-    if /usr/bin/probe-server -listen 127.0.0.1:0 >/dev/null 2>&1; then
-        echo "Error: probe-server unexpectedly succeeded without a token" >&2
-        exit 1
-    fi
+    test -f /usr/share/doc/proxy-selector/examples/tcp_forward.yaml
 }
 
 if [[ "$PACKAGER" == "deb" ]]; then
     ps_debs=( "${OUT_DIR}"/proxy-selector_*"${DISTRO}"_"${ARCH}".deb )
-    probe_debs=( "${OUT_DIR}"/probe-server_*"${DISTRO}"_"${ARCH}".deb )
     test "${#ps_debs[@]}" -eq 1
-    test "${#probe_debs[@]}" -eq 1
 
-    for deb in "${ps_debs[0]}" "${probe_debs[0]}"; do
-        echo "==> Inspecting ${deb}"
-        dpkg-deb --info "$deb"
-        dpkg-deb --contents "$deb"
-    done
+    echo "==> Inspecting ${ps_debs[0]}"
+    dpkg-deb --info "${ps_debs[0]}"
+    dpkg-deb --contents "${ps_debs[0]}"
 
     echo "==> Installing and smoke testing proxy-selector deb on ${DISTRO}/${ARCH}"
     apt-get install -y --no-install-recommends \
@@ -158,28 +140,15 @@ if [[ "$PACKAGER" == "deb" ]]; then
     echo "# preserved-check" >> /etc/proxy-selector/config.yaml
     apt-get remove -y proxy-selector
     test -f /etc/proxy-selector/config.yaml
-
-    echo "==> Installing and smoke testing probe-server deb on ${DISTRO}/${ARCH}"
-    apt-get install -y --no-install-recommends \
-        -o "Dpkg::Options::=--path-include=/usr/share/doc/probe-server/*" \
-        "${probe_debs[0]}"
-    verify_installed_probe_server
-    echo "# preserved-check" >> /etc/probe-server/config.yaml
-    apt-get remove -y probe-server
-    test -f /etc/probe-server/config.yaml
 else
     ps_rpms=( "${OUT_DIR}"/proxy-selector-*"${DISTRO}"."${EXPECT_RPM_ARCH}".rpm )
-    probe_rpms=( "${OUT_DIR}"/probe-server-*"${DISTRO}"."${EXPECT_RPM_ARCH}".rpm )
     test "${#ps_rpms[@]}" -eq 1
-    test "${#probe_rpms[@]}" -eq 1
 
-    for rpm_pkg in "${ps_rpms[0]}" "${probe_rpms[0]}"; do
-        echo "==> Inspecting ${rpm_pkg}"
-        rpm -qp --nosignature -i "$rpm_pkg"
-        rpm -qp --nosignature -l "$rpm_pkg"
-        rpm -qp --nosignature --scripts "$rpm_pkg"
-        test "$(rpm -qp --nosignature --qf '%{ARCH}\n' "$rpm_pkg")" = "$EXPECT_RPM_ARCH"
-    done
+    echo "==> Inspecting ${ps_rpms[0]}"
+    rpm -qp --nosignature -i "${ps_rpms[0]}"
+    rpm -qp --nosignature -l "${ps_rpms[0]}"
+    rpm -qp --nosignature --scripts "${ps_rpms[0]}"
+    test "$(rpm -qp --nosignature --qf '%{ARCH}\n' "${ps_rpms[0]}")" = "$EXPECT_RPM_ARCH"
 
     echo "==> Installing and smoke testing proxy-selector rpm on ${DISTRO}/${ARCH}"
     dnf install -y "${ps_rpms[0]}"
@@ -187,13 +156,6 @@ else
     echo "# preserved-check" >> /etc/proxy-selector/config.yaml
     dnf remove -y proxy-selector
     test -f /etc/proxy-selector/config.yaml || test -f /etc/proxy-selector/config.yaml.rpmsave
-
-    echo "==> Installing and smoke testing probe-server rpm on ${DISTRO}/${ARCH}"
-    dnf install -y "${probe_rpms[0]}"
-    verify_installed_probe_server
-    echo "# preserved-check" >> /etc/probe-server/config.yaml
-    dnf remove -y probe-server
-    test -f /etc/probe-server/config.yaml || test -f /etc/probe-server/config.yaml.rpmsave
 fi
 
 echo "==> Container verification passed for ${DISTRO}/${ARCH}"

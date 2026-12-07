@@ -16,6 +16,7 @@ import (
 	"proxy-selector/internal/geodata"
 	"proxy-selector/internal/input"
 	"proxy-selector/internal/routing"
+	"proxy-selector/internal/speedtest"
 	"proxy-selector/internal/strategy"
 )
 
@@ -26,85 +27,97 @@ type boundInput struct {
 }
 
 type Service struct {
-	outputs *outputGraph
-	inputs  []boundInput
-	geodata *geodata.Store
+	outputs     *outputGraph
+	inputs      []boundInput
+	geodata     *geodata.Store
+	probeServer *speedtest.Server
 }
 
-// Listen binds all configured inputs before any of them starts serving.
+// Listen binds all configured inputs and optional built-in probe_server before any of them starts serving.
 func Listen(ctx context.Context, cfg config.Config) (*Service, error) {
-	if len(cfg.InputGroups) == 0 {
-		return nil, errors.New("no proxy inputs configured")
+	if len(cfg.InputGroups) == 0 && cfg.ProbeServer == nil {
+		return nil, errors.New("no proxy inputs or probe_server configured")
 	}
-	if strings.TrimSpace(cfg.DataDir) == "" {
-		return nil, errors.New("data must specify a non-empty directory path")
-	}
-	store, err := geodata.NewStore(cfg.DataDir, cfg.Geodata, cfg.GeoRequirements)
-	if err != nil {
-		return nil, err
-	}
-	service := &Service{geodata: store}
-	var outputs []int
-	for i, group := range cfg.InputGroups {
-		if len(group.Inputs) == 0 || len(group.Routers) == 0 {
-			service.Close()
-			return nil, fmt.Errorf("input_groups[%d] requires inputs and routers", i)
+	service := &Service{}
+	if len(cfg.InputGroups) > 0 {
+		if strings.TrimSpace(cfg.DataDir) == "" {
+			return nil, errors.New("data must specify a non-empty directory path")
 		}
-		outputs = append(outputs, group.Routers.OutputIndices()...)
-		router := forward.Router{Select: func(request routing.Request) (strategy.Selection, error) {
-			request.Geodata = store.Snapshot()
-			index, ok := group.Routers.Resolve(request)
-			if !ok {
-				return strategy.Selection{}, errors.New("no matching route")
-			}
-			if cfg.Outputs[index].Type == config.OutputBlackhole {
-				return strategy.Selection{}, forward.ErrBlackhole
-			}
-			return service.outputs.selectOutput(index, strategy.Request{
-				Protocol: request.Protocol,
-				Host:     request.Destination.AddrString(),
-			}), nil
-		}}
-		for _, entry := range group.Inputs {
-			address := entry.Options.ListenAddress()
-			endpoint, err := entry.Options.Bind(ctx, router)
-			if err != nil {
+		store, err := geodata.NewStore(cfg.DataDir, cfg.Geodata, cfg.GeoRequirements)
+		if err != nil {
+			return nil, err
+		}
+		service.geodata = store
+		var outputs []int
+		for i, group := range cfg.InputGroups {
+			if len(group.Inputs) == 0 || len(group.Routers) == 0 {
 				service.Close()
-				return nil, fmt.Errorf("input_groups[%d]: listen %s on %s: %w", i, entry.Type, address, err)
+				return nil, fmt.Errorf("input_groups[%d] requires inputs and routers", i)
 			}
-			service.inputs = append(service.inputs, boundInput{
-				group:    i,
-				protocol: entry.Type,
-				endpoint: endpoint,
+			outputs = append(outputs, group.Routers.OutputIndices()...)
+			router := forward.Router{Select: func(request routing.Request) (strategy.Selection, error) {
+				request.Geodata = store.Snapshot()
+				index, ok := group.Routers.Resolve(request)
+				if !ok {
+					return strategy.Selection{}, errors.New("no matching route")
+				}
+				if cfg.Outputs[index].Type == config.OutputBlackhole {
+					return strategy.Selection{}, forward.ErrBlackhole
+				}
+				return service.outputs.selectOutput(index, strategy.Request{
+					Protocol: request.Protocol,
+					Host:     request.Destination.AddrString(),
+				}), nil
+			}}
+			for _, entry := range group.Inputs {
+				address := entry.Options.ListenAddress()
+				endpoint, err := entry.Options.Bind(ctx, router)
+				if err != nil {
+					service.Close()
+					return nil, fmt.Errorf("input_groups[%d]: listen %s on %s: %w", i, entry.Type, address, err)
+				}
+				service.inputs = append(service.inputs, boundInput{
+					group:    i,
+					protocol: entry.Type,
+					endpoint: endpoint,
+				})
+			}
+		}
+		if cfg.GeoOutputIndex != nil && store.HasDatasets() {
+			geoIndex := *cfg.GeoOutputIndex
+			if geoIndex < 0 || geoIndex >= len(cfg.Outputs) {
+				service.Close()
+				return nil, fmt.Errorf("geodata.output_key index %d out of range", geoIndex)
+			}
+			if cfg.Outputs[geoIndex].Type == config.OutputBlackhole {
+				service.Close()
+				return nil, fmt.Errorf("geodata.output_key references blackhole output %q", cfg.Outputs[geoIndex].Key)
+			}
+			outputs = append(outputs, geoIndex)
+			geoRouter := forward.Router{Select: func(request routing.Request) (strategy.Selection, error) {
+				return service.outputs.selectOutput(geoIndex, strategy.Request{
+					Protocol: request.Protocol,
+					Host:     request.Destination.AddrString(),
+				}), nil
+			}}
+			store.SetDialContext(func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+				dst := M.ParseSocksaddr(addr)
+				if err := service.outputs.waitTCPReady(dialCtx, geoIndex, dst.AddrString()); err != nil {
+					return nil, err
+				}
+				return geoRouter.DialTCP(dialCtx, dst)
 			})
 		}
+		service.outputs = newOutputGraph(cfg.DataDir, cfg.Outputs, outputs)
 	}
-	if cfg.GeoOutputIndex != nil && store.HasDatasets() {
-		geoIndex := *cfg.GeoOutputIndex
-		if geoIndex < 0 || geoIndex >= len(cfg.Outputs) {
+	if cfg.ProbeServer != nil {
+		srv, err := speedtest.Listen(ctx, *cfg.ProbeServer)
+		if err != nil {
 			service.Close()
-			return nil, fmt.Errorf("geodata.output_key index %d out of range", geoIndex)
+			return nil, fmt.Errorf("probe_server: listen on %s: %w", cfg.ProbeServer.Listen, err)
 		}
-		if cfg.Outputs[geoIndex].Type == config.OutputBlackhole {
-			service.Close()
-			return nil, fmt.Errorf("geodata.output_key references blackhole output %q", cfg.Outputs[geoIndex].Key)
-		}
-		outputs = append(outputs, geoIndex)
-		geoRouter := forward.Router{Select: func(request routing.Request) (strategy.Selection, error) {
-			return service.outputs.selectOutput(geoIndex, strategy.Request{
-				Protocol: request.Protocol,
-				Host:     request.Destination.AddrString(),
-			}), nil
-		}}
-		store.SetDialContext(func(dialCtx context.Context, _, addr string) (net.Conn, error) {
-			dst := M.ParseSocksaddr(addr)
-			if err := service.outputs.waitTCPReady(dialCtx, geoIndex, dst.AddrString()); err != nil {
-				return nil, err
-			}
-			return geoRouter.DialTCP(dialCtx, dst)
-		})
+		service.probeServer = srv
 	}
-	service.outputs = newOutputGraph(cfg.DataDir, cfg.Outputs, outputs)
 	return service, nil
 }
 
@@ -116,25 +129,39 @@ func (s *Service) Addrs() []net.Addr {
 	return addresses
 }
 
+func (s *Service) ProbeServerAddr() net.Addr {
+	if s.probeServer == nil {
+		return nil
+	}
+	return s.probeServer.Addr()
+}
+
 func (s *Service) Close() {
 	for _, entry := range s.inputs {
 		_ = entry.endpoint.Close()
+	}
+	if s.probeServer != nil {
+		_ = s.probeServer.Close()
 	}
 }
 
 func (s *Service) Serve(ctx context.Context) error {
 	defer s.Close()
-	err := s.outputs.load(ctx)
-	if ctx.Err() != nil {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("load initial proxy outputs: %w", err)
+	if s.outputs != nil {
+		err := s.outputs.load(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("load initial proxy outputs: %w", err)
+		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var workers sync.WaitGroup
-	workers.Go(func() { s.outputs.run(ctx) })
+	if s.outputs != nil {
+		workers.Go(func() { s.outputs.run(ctx) })
+	}
 	if s.geodata != nil {
 		err := s.geodata.Load(ctx)
 		if ctx.Err() != nil {
@@ -164,6 +191,32 @@ func (s *Service) Serve(ctx context.Context) error {
 			}
 			failed.Do(func() {
 				firstFailure = fmt.Errorf("input_groups[%d]: serve %s on %s: %w", entry.group, entry.protocol, entry.endpoint.Addr(), err)
+				cancel()
+			})
+		})
+	}
+	if s.probeServer != nil {
+		cfg := s.probeServer.Config()
+		slog.Info("probe server listening",
+			"address", s.probeServer.Addr(),
+			"max_conns", cfg.MaxConns,
+			"max_download_bytes", cfg.MaxDownloadBytes.String(),
+			"max_download_duration", cfg.MaxDownloadDuration,
+			"max_upload_bytes", cfg.MaxUploadBytes.String(),
+			"max_upload_duration", cfg.MaxUploadDuration,
+			"max_ping_count", cfg.MaxPingCount,
+			"idle_timeout", cfg.IdleTimeout,
+		)
+		workers.Go(func() {
+			err := s.probeServer.Serve(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			if err == nil {
+				err = errors.New("probe server stopped unexpectedly")
+			}
+			failed.Do(func() {
+				firstFailure = fmt.Errorf("probe_server on %s: %w", s.probeServer.Addr(), err)
 				cancel()
 			})
 		})

@@ -8,15 +8,14 @@
 
 ```sh
 cp examples/outputs.yaml config.yaml
-./build-proxy-selector.sh
+./build.sh
 ./proxy-selector -c config.yaml
 ```
 
-如需在目标机器部署独立测速服务端 `probe-server`，使用独立脚本构建：
+如需在目标机器启用内置测速服务端，可在 `config.yaml` 顶层添加 `probe_server` 配置块（支持仅运行测速服务端，也可与代理入口同进程运行）：
 
 ```sh
-./build-probe-server.sh
-./probe-server -listen :9090 -token your-secret-token
+./proxy-selector -c examples/probe_server.yaml
 ```
 
 顶层 `data` 必填，例如 `data: ./data`。相对路径以配置文件所在目录为基准，也可填写绝对路径。Geo 数据缓存保存在该目录的 `geodata/` 下，订阅缓存保存在 `subscriptions/` 下。缓存文件名包含源链接的 SHA-256，链接变更会使用对应的缓存。
@@ -178,7 +177,7 @@ routers:
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `type` | `http` | 探测类型，支持 `http`（HTTP 链接检测）或 `speedtest`（对接目标机 `probe-server` 精确延迟/抖动/带宽检测）。 |
+| `type` | `http` | 探测类型，支持 `http`（HTTP 链接检测）或 `speedtest`（对接目标机 `proxy-selector` 内置 `probe_server` 精确延迟/抖动/带宽检测）。 |
 | `interval` | `60s` | 两轮探测之间的等待时间；设为 `0s` 可关闭定时轮询（仅响应节点更新与触发事件）。 |
 | `timeout` | `http`: `5s`；`speedtest`: `max(15s, dl+ul+5s)` | 每个节点的单次探测超时。`speedtest` 开启带宽测速时须大于 `download_duration + upload_duration`。 |
 | `udp_dns` | `1.1.1.1:53` | UDP DNS 探测服务器，格式为 IP 和端口，查询 `example.com.` 的 A 记录。显式设为 `""` 可关闭主动 UDP 探测（此时 UDP 选路复用 TCP 健康状态与指标）。 |
@@ -199,7 +198,7 @@ routers:
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `server` | 必填 | 目标机器 `probe-server` 监听地址，格式 `host:port`。 |
+| `server` | 必填 | 目标机器 `probe_server` 监听地址，格式 `host:port`。 |
 | `token` | 必填 | 强制 HMAC-SHA256 鉴权密钥，须与服务端一致（明文不在网络传输）。 |
 | `ping_count` | `5` | 建立连接后连续 Ping/Pong 采样次数，统计 Min/Avg/P50/P95/Max 与抖动（Jitter），以 P50 作为主延迟。 |
 | `download_bytes` | `8MiB` | 下行测速最大字节数（支持 `KiB`/`MiB`/`MB` 或整数）；设为 `0` 可关闭下行测速（仅测精确 RTT 与抖动）。 |
@@ -214,22 +213,19 @@ routers:
 
 策略在启动和关联订阅更新后触发探测（`lazy: true` 时在首次命中后触发），直接使用最新一次成功探测结果并保留最近 10 次探测历史。默认 `INFO` 日志会记录每轮探测汇总（含 `probe_type`、`best_tcp_latency`、`best_download`）、节点健康状态变化（含 `jitter`、`download`、`upload`）以及达到 `max_failed_times` 触发的强制探测；用 `-debug` 查看每次单节点完整探测明细（含建连、握手、RTT 各分位与带宽）。
 
-## 目标机测速服务端（probe-server）
+## 内置测速服务端（`probe_server`）
 
-`probe-server` 是部署在目标测试机器上的轻量级纯 TCP 二进制测速服务端，强制启用 HMAC-SHA256 Token 鉴权，零外部代理依赖，不依赖 HTTP 协议与 TLS。
+`proxy-selector` 内置轻量级纯 TCP 二进制测速服务端，强制启用 HMAC-SHA256 Token 鉴权，不依赖 HTTP 协议与 TLS。通过在配置文件顶层添加 `probe_server` 块启用：
+
+- **纯测速服务端模式**：配置文件仅包含 `probe_server` 块即可启动（可省略 `data`、`outputs` 和 `input_groups`）。
+- **混合模式**：将 `probe_server` 块直接加入现有的代理配置文件，与 `vmess` / `socks5` / `http` / `mixed` / `tcp_forward` 等代理入口在同一进程与同一 systemd 服务中运行。
 
 ```sh
-# 独立构建
-./build-probe-server.sh
-
-# 命令行直接启动（也可通过 PROBE_SERVER_TOKEN 环境变量传入密钥）
-./probe-server -listen 0.0.0.0:9090 -token replace-with-your-secret-token
-
-# 使用配置文件启动（命令行显式参数可覆盖配置文件）
-./probe-server -c examples/probe-server.yaml
+./build.sh
+./proxy-selector -c examples/probe_server.yaml
 ```
 
-完整配置项见 [examples/probe-server.yaml](examples/probe-server.yaml)，支持 `listen`、`token`（必填）、`max_conns`、`max_download_bytes`、`max_download_duration`、`max_upload_bytes`、`max_upload_duration`、`max_ping_count`、`idle_timeout`。
+完整配置项见 [examples/probe_server.yaml](examples/probe_server.yaml)，支持 `listen`（默认 `:9090`）、`token`（必填）、`max_conns`、`max_download_bytes`、`max_download_duration`、`max_upload_bytes`、`max_upload_duration`、`max_ping_count`、`idle_timeout`。
 
 ## 验证
 
@@ -241,7 +237,7 @@ go test -tags with_utls -race ./...
 
 ## 安装包部署（deb / rpm / tar.gz）
 
-推送 `v*` 标签（如 `v0.1.0`）后，[release.yml](.github/workflows/release.yml) 会在 `amd64` 与 `arm64` 双架构的 **Ubuntu 24.04**、**Ubuntu 26.04**、**Debian 11** 和 **Rocky Linux 9** 容器内分别独立编译、打包并完成真实包管理器安装验收，同时发布 `proxy-selector` 与 `probe-server` 的 `.deb`、`.rpm` 安装包与独立二进制 `.tar.gz` 压缩包（附带统一 `SHA256SUMS`）。
+推送 `v*` 标签（如 `v0.1.0`）后，[release.yml](.github/workflows/release.yml) 会在 `amd64` 与 `arm64` 双架构的 **Ubuntu 24.04**、**Ubuntu 26.04**、**Debian 11** 和 **Rocky Linux 9** 容器内分别独立编译、打包并完成真实包管理器安装验收，发布 `proxy-selector` 的 `.deb`、`.rpm` 安装包与独立二进制 `.tar.gz` 压缩包（附带统一 `SHA256SUMS`）。
 
 | 发行版 | `DISTRO` 标识 | 安装包格式 | 架构 |
 | --- | --- | --- | --- |
@@ -253,41 +249,28 @@ go test -tags with_utls -race ./...
 ```sh
 # Ubuntu 24.04 / 26.04 / Debian 11（将 <version>、<distro> 与架构替换为实际值）
 sudo apt-get install ./proxy-selector_<version>-1~<distro>_amd64.deb
-sudo apt-get install ./probe-server_<version>-1~<distro>_amd64.deb
 
 # Rocky Linux 9
 sudo dnf install ./proxy-selector-<version>-1.rocky9.x86_64.rpm
-sudo dnf install ./probe-server-<version>-1.rocky9.x86_64.rpm
 
 # 独立二进制压缩包（按需解压运行）
 tar -xzf proxy-selector_<version>_<distro>_amd64.tar.gz
-tar -xzf probe-server_<version>_<distro>_amd64.tar.gz
 ```
 
 `proxy-selector` 安装包包含：
 - 可执行文件：`/usr/bin/proxy-selector`（支持 `proxy-selector -version` 查看版本）
-- 配置文件：`/etc/proxy-selector/config.yaml`（升级时保留已有修改；完整示例位于 `/usr/share/doc/proxy-selector/examples/`）
+- 配置文件：`/etc/proxy-selector/config.yaml`（升级时保留已有修改；完整示例位于 `/usr/share/doc/proxy-selector/examples/`，含 `probe_server.yaml`）
 - 数据目录：`/var/lib/proxy-selector`
 - systemd 服务：`/usr/lib/systemd/system/proxy-selector.service`（以 `proxy-selector` 系统用户运行，并预置 `CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE` 权限以支持 Linux TPROXY）
 
-`probe-server` 安装包包含：
-- 可执行文件：`/usr/bin/probe-server`（支持 `probe-server -version` 查看版本）
-- 配置文件：`/etc/probe-server/config.yaml`（升级时保留已有修改，启动前须填写非空 `token`；示例位于 `/usr/share/doc/probe-server/examples/probe-server.yaml`）
-- systemd 服务：`/usr/lib/systemd/system/probe-server.service`（以 `probe-server` 系统用户运行，预置 `CAP_NET_BIND_SERVICE`）
-
-编辑对应配置文件后启动并启用服务：
+编辑配置文件后启动并启用服务：
 
 ```sh
-# proxy-selector
 sudo systemctl enable --now proxy-selector
 sudo journalctl -u proxy-selector -f
-
-# probe-server（在目标机器上）
-sudo systemctl enable --now probe-server
-sudo journalctl -u probe-server -f
 ```
 
-本地如已安装 [nFPM](https://nfpm.goreleaser.com/)，也可直接构建全部安装包与 `.tar.gz` 到 `dist/`（支持通过 `TARGETS`、`ARCHES`、`DISTRO`、`PACKAGERS`、`BUILD_TARBALLS` 按需筛选）：
+本地如已安装 [nFPM](https://nfpm.goreleaser.com/)，也可直接构建全部安装包与 `.tar.gz` 到 `dist/`（支持通过 `ARCHES`、`DISTRO`、`PACKAGERS`、`BUILD_TARBALLS` 按需筛选）：
 
 ```sh
 ./packaging/package.sh v0.1.0

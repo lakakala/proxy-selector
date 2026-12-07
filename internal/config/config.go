@@ -14,6 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"proxy-selector/internal/geodata"
+	"proxy-selector/internal/speedtest"
 	"proxy-selector/internal/subscription"
 )
 
@@ -24,6 +25,7 @@ type Config struct {
 	Geodata         geodata.Config
 	GeoRequirements geodata.Requirements
 	GeoOutputIndex  *int
+	ProbeServer     *speedtest.ServerConfig
 }
 
 type configFile struct {
@@ -35,6 +37,7 @@ type configFile struct {
 	InputGroups  []*inputGroupFile   `yaml:"input_groups"`
 	Geodata      geodataFile         `yaml:"geodata"`
 	GeoRefresh   time.Duration       `yaml:"geodata_refresh"`
+	ProbeServer  *probeServerFile    `yaml:"probe_server"`
 }
 
 func Load(path string) (Config, error) {
@@ -46,7 +49,7 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("config %s: %w", path, err)
 	}
-	if !filepath.IsAbs(config.DataDir) {
+	if config.DataDir != "" && !filepath.IsAbs(config.DataDir) {
 		config.DataDir, err = filepath.Abs(filepath.Join(filepath.Dir(path), config.DataDir))
 		if err != nil {
 			return Config{}, fmt.Errorf("resolve data directory: %w", err)
@@ -63,6 +66,7 @@ func Parse(body []byte) (Config, error) {
 		Outputs      yaml.Node `yaml:"outputs"`
 		Selection    yaml.Node `yaml:"selection"`
 		InputGroups  yaml.Node `yaml:"input_groups"`
+		ProbeServer  yaml.Node `yaml:"probe_server"`
 	}
 	if err := yaml.Unmarshal(body, &header); err != nil {
 		return Config{}, err
@@ -70,6 +74,15 @@ func Parse(body []byte) (Config, error) {
 	if header.Selection.Kind != 0 {
 		return Config{}, errors.New("top-level selection has moved to outputs[].selection")
 	}
+	if header.ProbeServer.Kind != 0 && header.ProbeServer.Kind != yaml.MappingNode {
+		return Config{}, errors.New("probe_server must be a mapping")
+	}
+	hasProbeServer := header.ProbeServer.Kind != 0
+	hasProxy := header.InputGroups.Kind != 0 ||
+		header.Outputs.Kind != 0 ||
+		header.Inputs.Kind != 0 ||
+		header.SOCKS5.Kind != 0 ||
+		header.Subscription.Kind != 0
 	grouped := header.InputGroups.Kind != 0
 	if grouped {
 		if header.Inputs.Kind != 0 || header.SOCKS5.Kind != 0 {
@@ -106,12 +119,32 @@ func Parse(body []byte) (Config, error) {
 		return Config{}, errors.New("configuration must contain a single YAML document")
 	}
 	var dataDir string
-	if wire.Data.ShortTag() != "!!str" || wire.Data.Decode(&dataDir) != nil || strings.TrimSpace(dataDir) == "" {
-		return Config{}, errors.New("data must specify a non-empty directory path")
+	if wire.Data.Kind != 0 || hasProxy || !hasProbeServer {
+		if wire.Data.ShortTag() != "!!str" || wire.Data.Decode(&dataDir) != nil || strings.TrimSpace(dataDir) == "" {
+			return Config{}, errors.New("data must specify a non-empty directory path")
+		}
+	}
+	cleanDataDir := ""
+	if dataDir != "" {
+		cleanDataDir = filepath.Clean(dataDir)
+	}
+	var probeServer *speedtest.ServerConfig
+	if wire.ProbeServer != nil {
+		if err := wire.ProbeServer.config.Validate(); err != nil {
+			return Config{}, fmt.Errorf("probe_server: %w", err)
+		}
+		cfgCopy := wire.ProbeServer.config
+		probeServer = &cfgCopy
 	}
 	geo, err := wire.Geodata.parse(wire.GeoRefresh)
 	if err != nil {
 		return Config{}, err
+	}
+	if !hasProxy && hasProbeServer {
+		if _, err := wire.Geodata.resolveOutput(nil, nil); err != nil {
+			return Config{}, err
+		}
+		return Config{DataDir: cleanDataDir, Geodata: geo, ProbeServer: probeServer}, nil
 	}
 	outputs, err := parseOutputs(wire.Outputs, wire.Subscription)
 	if err != nil {
@@ -128,7 +161,7 @@ func Parse(body []byte) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	cfg := Config{DataDir: filepath.Clean(dataDir), Outputs: outputs, Geodata: geo, GeoOutputIndex: geoOutput}
+	cfg := Config{DataDir: cleanDataDir, Outputs: outputs, Geodata: geo, GeoOutputIndex: geoOutput, ProbeServer: probeServer}
 	if grouped {
 		cfg.InputGroups, err = parseInputGroups(wire.InputGroups, outputIndex, &cfg.GeoRequirements)
 		if err != nil {

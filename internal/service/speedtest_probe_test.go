@@ -11,8 +11,10 @@ import (
 
 	M "github.com/sagernet/sing/common/metadata"
 
+	"proxy-selector/internal/config"
 	"proxy-selector/internal/outbound"
 	"proxy-selector/internal/routing"
+	"proxy-selector/internal/service"
 	"proxy-selector/internal/speedtest"
 	"proxy-selector/internal/strategy"
 	"proxy-selector/internal/subscription"
@@ -172,5 +174,150 @@ input_groups:
 
 	if len(slowRequests) != 0 {
 		t.Fatal("slow relay was unexpectedly used despite failing min_bandwidth")
+	}
+}
+
+func TestStandaloneProbeServerService(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+probe_server:
+  listen: "127.0.0.1:0"
+  token: "standalone-secret"
+  max_download_bytes: "1MiB"
+  max_download_duration: 2s
+`))
+	if err != nil {
+		t.Fatalf("config.Parse error = %v", err)
+	}
+	svc, err := service.Listen(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("service.Listen error = %v", err)
+	}
+	if len(svc.Addrs()) != 0 {
+		t.Fatalf("Addrs() = %v, want empty in standalone probe_server mode", svc.Addrs())
+	}
+	addr := svc.ProbeServerAddr()
+	if addr == nil {
+		t.Fatal("ProbeServerAddr() = nil, want bound listener address")
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- svc.Serve(ctx) }()
+	var stopped sync.Once
+	stop := func() {
+		stopped.Do(func() {
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("Serve() error = %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Error("standalone probe_server service did not exit after cancellation")
+			}
+		})
+	}
+	t.Cleanup(stop)
+
+	dial := func(dialCtx context.Context, target string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(dialCtx, "tcp", target)
+	}
+	res, err := speedtest.Probe(t.Context(), dial, speedtest.ClientConfig{
+		Server:           addr.String(),
+		Token:            "standalone-secret",
+		PingCount:        3,
+		DownloadBytes:    speedtest.ByteSize(256 << 10),
+		DownloadDuration: 2 * time.Second,
+		WarmupDuration:   20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("speedtest.Probe error = %v", err)
+	}
+	if res.RTT.Samples != 3 || res.DownloadBytes == 0 || res.DownloadBytesPerSec <= 0 {
+		t.Fatalf("unexpected probe result: %+v", res)
+	}
+
+	if _, err := speedtest.ProbeRTT(t.Context(), dial, speedtest.ClientConfig{
+		Server:    addr.String(),
+		Token:     "wrong-secret",
+		PingCount: 1,
+	}); err == nil {
+		t.Fatal("expected authentication error with wrong token")
+	}
+
+	stop()
+	if conn, err := net.DialTimeout("tcp", addr.String(), time.Second); err == nil {
+		_ = conn.Close()
+		t.Fatalf("probe_server %s still accepts connections after shutdown", addr)
+	}
+}
+
+func TestCombinedProxyAndProbeServerService(t *testing.T) {
+	cfg := parseConfig(t, `
+probe_server:
+  listen: "127.0.0.1:0"
+  token: "combined-secret"
+outputs:
+  - {key: direct, type: direct}
+input_groups:
+  - inputs: [{type: socks5, options: {listen: "127.0.0.1:0", username: tester, password: secret}}]
+    routers: [{type: all, output_key: direct}]
+`)
+	svc, err := service.Listen(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("service.Listen error = %v", err)
+	}
+	if len(svc.Addrs()) != 1 || svc.ProbeServerAddr() == nil {
+		t.Fatalf("Addrs=%v ProbeServerAddr=%v", svc.Addrs(), svc.ProbeServerAddr())
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- svc.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Serve() error = %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("combined service did not exit after cancellation")
+		}
+	})
+
+	echo := listenTCP(t)
+	accept(t, echo, func(conn net.Conn) { _, _ = io.Copy(conn, conn) })
+	target := M.SocksaddrFromNet(echo.Addr()).Unwrap()
+	exchangeTCP(t, connectThrough(t, svc.Addrs()[0].String(), target), "combined socks5")
+
+	dial := func(dialCtx context.Context, dst string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(dialCtx, "tcp", dst)
+	}
+	res, err := speedtest.ProbeRTT(t.Context(), dial, speedtest.ClientConfig{
+		Server:    svc.ProbeServerAddr().String(),
+		Token:     "combined-secret",
+		PingCount: 2,
+	})
+	if err != nil {
+		t.Fatalf("speedtest.ProbeRTT error = %v", err)
+	}
+	if res.RTT.Samples != 2 {
+		t.Fatalf("RTT.Samples = %d, want 2", res.RTT.Samples)
+	}
+
+	// Verify Listen closes already-bound proxy inputs if probe_server fails to bind.
+	conflictCfg := parseConfig(t, fmt.Sprintf(`
+probe_server:
+  listen: %q
+  token: "combined-secret"
+outputs:
+  - {key: direct, type: direct}
+input_groups:
+  - inputs: [{type: socks5, options: {listen: "127.0.0.1:0"}}]
+    routers: [{type: all, output_key: direct}]
+`, svc.ProbeServerAddr().String()))
+	if _, err := service.Listen(t.Context(), conflictCfg); err == nil {
+		t.Fatal("expected Listen error when probe_server address is already in use")
 	}
 }

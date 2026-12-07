@@ -1,0 +1,17 @@
+# proxy-selector 内置测速服务端（纯测速模式）配置示例
+# 运行: ./proxy-selector -c examples/probe_server.yaml
+# 也可将 probe_server 块直接加入包含 outputs 与 input_groups 的配置中同进程运行。
+
+probe_server:
+  listen: "0.0.0.0:9090"
+  # 必填：与探测端 selection.options.probe.options.token 保持一致
+  token: "replace-with-your-secret-token"
+
+  # 并发连接与单次测速安全上限
+  max_conns: 128
+  max_download_bytes: "64MiB"
+  max_download_duration: 15s
+  max_upload_bytes: "64MiB"
+  max_upload_duration: 15s
+  max_ping_count: 100
+  idle_timeout: 15s

@@ -16,7 +16,6 @@ MAINTAINER="${MAINTAINER:-proxy-selector maintainers}"
 HOMEPAGE="${HOMEPAGE:-}"
 OUT_DIR="${OUT_DIR:-dist}"
 ARCHES="${ARCHES:-amd64 arm64}"
-TARGETS="${TARGETS:-proxy-selector probe-server}"
 PACKAGERS="${PACKAGERS-deb rpm}"
 BUILD_TARBALLS="${BUILD_TARBALLS:-1}"
 
@@ -31,82 +30,60 @@ trap 'rm -rf "$BUILD_DIR"' EXIT
 
 mkdir -p "$OUT_DIR"
 rm -f "$OUT_DIR"/proxy-selector*.deb "$OUT_DIR"/proxy-selector*.rpm "$OUT_DIR"/proxy-selector*.tar.gz \
-      "$OUT_DIR"/probe-server*.deb "$OUT_DIR"/probe-server*.rpm "$OUT_DIR"/probe-server*.tar.gz \
       "$OUT_DIR"/SHA256SUMS
 
 export VERSION MAINTAINER HOMEPAGE
 
-for target in $TARGETS; do
-    case "$target" in
-        proxy-selector)
-            nfpm_cfg="packaging/nfpm.yaml"
-            build_script="./build-proxy-selector.sh"
-            ;;
-        probe-server)
-            nfpm_cfg="packaging/nfpm-probe-server.yaml"
-            build_script="./build-probe-server.sh"
-            ;;
-        *)
-            echo "Unknown target: ${target} (expected proxy-selector or probe-server)" >&2
-            exit 1
-            ;;
-    esac
+for arch in $ARCHES; do
+    binary_path="${BUILD_DIR}/proxy-selector-${arch}"
+    echo "==> Building proxy-selector linux/${arch} (version ${VERSION}${DISTRO:+, distro ${DISTRO}})"
+    CGO_ENABLED=0 ./build.sh --os linux --arch "$arch" -v "$VERSION" -o "$binary_path"
 
-    for arch in $ARCHES; do
-        binary_path="${BUILD_DIR}/${target}-${arch}"
-        echo "==> Building ${target} linux/${arch} (version ${VERSION}${DISTRO:+, distro ${DISTRO}})"
-        CGO_ENABLED=0 "$build_script" --os linux --arch "$arch" -v "$VERSION" -o "$binary_path"
+    export ARCH="$arch"
+    export BINARY_PATH="$binary_path"
 
-        export ARCH="$arch"
-        export BINARY_PATH="$binary_path"
+    for packager in $PACKAGERS; do
+        case "$packager" in
+            deb)
+                if [[ -n "$DISTRO" ]]; then
+                    export RELEASE="${BASE_RELEASE}~${DISTRO}"
+                else
+                    export RELEASE="${BASE_RELEASE}"
+                fi
+                ;;
+            rpm)
+                if [[ -n "$DISTRO" ]]; then
+                    export RELEASE="${BASE_RELEASE}.${DISTRO}"
+                else
+                    export RELEASE="${BASE_RELEASE}"
+                fi
+                ;;
+            *)
+                echo "Unknown packager: ${packager} (expected deb or rpm)" >&2
+                exit 1
+                ;;
+        esac
 
-        for packager in $PACKAGERS; do
-            case "$packager" in
-                deb)
-                    if [[ -n "$DISTRO" ]]; then
-                        export RELEASE="${BASE_RELEASE}~${DISTRO}"
-                    else
-                        export RELEASE="${BASE_RELEASE}"
-                    fi
-                    ;;
-                rpm)
-                    if [[ -n "$DISTRO" ]]; then
-                        export RELEASE="${BASE_RELEASE}.${DISTRO}"
-                    else
-                        export RELEASE="${BASE_RELEASE}"
-                    fi
-                    ;;
-                *)
-                    echo "Unknown packager: ${packager} (expected deb or rpm)" >&2
-                    exit 1
-                    ;;
-            esac
-
-            echo "==> Packaging ${target} ${packager} for ${arch} (release ${RELEASE})"
-            nfpm package --config "$nfpm_cfg" --packager "$packager" --target "$OUT_DIR"
-        done
-
-        if [[ "$BUILD_TARBALLS" -eq 1 ]]; then
-            stage_dir="${BUILD_DIR}/tar-${target}-${arch}"
-            mkdir -p "${stage_dir}/examples"
-            cp "$binary_path" "${stage_dir}/${target}"
-            chmod 0755 "${stage_dir}/${target}"
-            if [[ "$target" == "proxy-selector" ]]; then
-                cp README.md "${stage_dir}/README.md"
-                cp examples/*.yaml "${stage_dir}/examples/"
-            else
-                cp examples/probe-server.yaml "${stage_dir}/examples/probe-server.yaml"
-            fi
-
-            if [[ -n "$DISTRO" ]]; then
-                tarball_name="${target}_${VERSION}_${DISTRO}_${arch}.tar.gz"
-            else
-                tarball_name="${target}_${VERSION}_linux_${arch}.tar.gz"
-            fi
-            echo "==> Archiving ${tarball_name}"
-            tar -C "$stage_dir" -czf "${OUT_DIR}/${tarball_name}" .
-        fi
+        echo "==> Packaging proxy-selector ${packager} for ${arch} (release ${RELEASE})"
+        nfpm package --config packaging/nfpm.yaml --packager "$packager" --target "$OUT_DIR"
     done
+
+    if [[ "$BUILD_TARBALLS" -eq 1 ]]; then
+        stage_dir="${BUILD_DIR}/tar-proxy-selector-${arch}"
+        mkdir -p "${stage_dir}/examples"
+        cp "$binary_path" "${stage_dir}/proxy-selector"
+        chmod 0755 "${stage_dir}/proxy-selector"
+        cp README.md "${stage_dir}/README.md"
+        cp examples/*.yaml "${stage_dir}/examples/"
+
+        if [[ -n "$DISTRO" ]]; then
+            tarball_name="proxy-selector_${VERSION}_${DISTRO}_${arch}.tar.gz"
+        else
+            tarball_name="proxy-selector_${VERSION}_linux_${arch}.tar.gz"
+        fi
+        echo "==> Archiving ${tarball_name}"
+        tar -C "$stage_dir" -czf "${OUT_DIR}/${tarball_name}" .
+    fi
 done
 
 (

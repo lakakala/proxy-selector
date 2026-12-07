@@ -26,7 +26,7 @@ const (
 	DefaultServerIdleTimeout         = 15 * time.Second
 )
 
-// ServerConfig configures the standalone probe-server binary and in-process Server.
+// ServerConfig configures the built-in probe_server TCP speedtest listener.
 type ServerConfig struct {
 	Listen              string        `yaml:"listen"`
 	Token               string        `yaml:"token"`
@@ -110,6 +110,10 @@ func Listen(ctx context.Context, cfg ServerConfig) (*Server, error) {
 
 func (s *Server) Addr() net.Addr {
 	return s.listener.Addr()
+}
+
+func (s *Server) Config() ServerConfig {
+	return s.cfg
 }
 
 func (s *Server) Close() error {
@@ -220,7 +224,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 	if !verifyAuthTag(s.cfg.Token, hello.Nonce, hello.AuthTag) {
-		slog.Debug("probe-server auth rejected", "remote", remote)
+		slog.Debug("probe_server auth rejected", "remote", remote)
 		_ = writeFrame(conn, MsgError, encodeError(ErrCodeUnauthorized, "authentication failed"))
 		return
 	}
@@ -249,7 +253,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		hdr, err := readHeader(br)
 		if err != nil {
 			if !errors.Is(err, io.EOF) && ctx.Err() == nil {
-				slog.Debug("probe-server read ended", "remote", remote, "error", err)
+				slog.Debug("probe_server read ended", "remote", remote, "error", err)
 			}
 			return
 		}
@@ -321,7 +325,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			if hdr.Length > 0 {
 				_, _ = readControlPayload(br, hdr.Length)
 			}
-			slog.Debug("probe-server session completed",
+			slog.Debug("probe_server session completed",
 				"remote", remote,
 				"pings", pings,
 				"download_bytes", downloadBytes,

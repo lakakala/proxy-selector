@@ -14,7 +14,7 @@ RUN_TEST=0
 
 usage() {
     cat <<'EOF'
-Usage: ./build-proxy-selector.sh [options]
+Usage: ./build.sh [options]
 
 Options:
   -o, --output <path>     Output binary path (default: ./proxy-selector)

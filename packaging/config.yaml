@@ -4,6 +4,11 @@
 
 data: /var/lib/proxy-selector
 
+# 内置测速服务端示例（按需取消注释；也可省略下方 outputs 与 input_groups 仅运行测速服务端）：
+# probe_server:
+#   listen: "0.0.0.0:9090"
+#   token: "replace-with-your-secret-token"
+
 outputs:
   - key: direct
     type: direct

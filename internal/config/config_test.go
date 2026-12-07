@@ -12,6 +12,7 @@ import (
 	"proxy-selector/internal/httpproxy"
 	"proxy-selector/internal/mixed"
 	"proxy-selector/internal/socks5"
+	"proxy-selector/internal/speedtest"
 	"proxy-selector/internal/subscription"
 	"proxy-selector/internal/tcpforward"
 	"proxy-selector/internal/tproxy"
@@ -402,7 +403,7 @@ func TestExampleConfigs(t *testing.T) {
 		"failover": {"failover"}, "outputs": {"sticky"}, "inputs": {"lowest_latency", "round_robin"},
 		"mihomo": {"lowest_latency", "failover"}, "detour_lowest_latency": {"lowest_latency"},
 		"speedtest": {"highest_bandwidth", "lowest_latency"},
-		"tproxy": nil, "tcp_forward": nil, "detour": nil, "geodata": nil, "mixed_vmess": nil,
+		"tproxy": nil, "tcp_forward": nil, "detour": nil, "geodata": nil, "mixed_vmess": nil, "probe_server": nil,
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg, err := Load(filepath.Join("..", "..", "examples", name+".yaml"))
@@ -641,6 +642,11 @@ func TestRejectInvalidConfig(t *testing.T) {
 		{"inputs: [{type: tcp_forward, options: {listen: '127.0.0.1:2222', target: 'example.com:22', username: a}}]", "field username"},
 		{"inputs: [{type: tcp_forward, options: {listen: '127.0.0.1:2222', server: 'example.com:22'}}]", "field server"},
 		{"inputs: [{type: http}]\nsocks5: {}", "inputs and top-level socks5 cannot both be configured"},
+		{"probe_server: null", "probe_server must be a mapping"},
+		{"probe_server: true", "probe_server must be a mapping"},
+		{"probe_server: {listen: ':9090'}", "probe_server: token must be non-empty"},
+		{"probe_server: {listen: 'bad-addr', token: secret}", "probe_server: listen"},
+		{"probe_server: {token: secret, unknown_opt: 1}", "field unknown_opt"},
 		{"---\nsubscription: {url: https://example.test/another}", "single YAML document"},
 	}
 	for _, tc := range cases {
@@ -671,4 +677,109 @@ func TestPackagingDefaultConfig(t *testing.T) {
 	if !slices.Equal(gotTypes, []string{"socks5", "http"}) {
 		t.Fatalf("input types = %v, want [socks5 http]", gotTypes)
 	}
+}
+
+func TestProbeServerConfig(t *testing.T) {
+	t.Run("standalone_defaults", func(t *testing.T) {
+		cfg, err := Parse([]byte("probe_server:\n  token: my-secret\n"))
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+		if cfg.DataDir != "" {
+			t.Fatalf("DataDir = %q, want empty", cfg.DataDir)
+		}
+		if len(cfg.InputGroups) != 0 || len(cfg.Outputs) != 0 {
+			t.Fatalf("unexpected proxy sections: groups=%d outputs=%d", len(cfg.InputGroups), len(cfg.Outputs))
+		}
+		want := speedtest.DefaultServerConfig()
+		want.Token = "my-secret"
+		if cfg.ProbeServer == nil || *cfg.ProbeServer != want {
+			t.Fatalf("ProbeServer = %+v, want %+v", cfg.ProbeServer, want)
+		}
+	})
+
+	t.Run("standalone_load_and_custom_fields", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "probe.yaml")
+		body := `
+probe_server:
+  listen: "127.0.0.1:19090"
+  token: "top-secret"
+  max_conns: 32
+  max_download_bytes: "16MiB"
+  max_download_duration: 10s
+  max_upload_bytes: "8MiB"
+  max_upload_duration: 5s
+  max_ping_count: 20
+  idle_timeout: 8s
+`
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.DataDir != "" {
+			t.Fatalf("DataDir = %q, want empty", cfg.DataDir)
+		}
+		want := speedtest.ServerConfig{
+			Listen:              "127.0.0.1:19090",
+			Token:               "top-secret",
+			MaxConns:            32,
+			MaxDownloadBytes:    speedtest.ByteSize(16 << 20),
+			MaxDownloadDuration: 10 * time.Second,
+			MaxUploadBytes:      speedtest.ByteSize(8 << 20),
+			MaxUploadDuration:   5 * time.Second,
+			MaxPingCount:        20,
+			IdleTimeout:         8 * time.Second,
+		}
+		if cfg.ProbeServer == nil || *cfg.ProbeServer != want {
+			t.Fatalf("ProbeServer = %+v, want %+v", cfg.ProbeServer, want)
+		}
+	})
+
+	t.Run("combined_with_proxy", func(t *testing.T) {
+		cfg, err := parseTestConfig([]byte(`
+probe_server:
+  listen: "0.0.0.0:9090"
+  token: "combo-secret"
+outputs:
+  - {key: direct, type: direct}
+input_groups:
+  - inputs: [{type: socks5, options: {listen: "127.0.0.1:1080"}}]
+    routers: [{type: all, output_key: direct}]
+`))
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+		if cfg.ProbeServer == nil || cfg.ProbeServer.Listen != "0.0.0.0:9090" || cfg.ProbeServer.Token != "combo-secret" {
+			t.Fatalf("ProbeServer = %+v", cfg.ProbeServer)
+		}
+		if len(cfg.InputGroups) != 1 || len(cfg.Outputs) != 1 {
+			t.Fatalf("unexpected proxy sections: groups=%d outputs=%d", len(cfg.InputGroups), len(cfg.Outputs))
+		}
+	})
+
+	t.Run("reject_invalid_standalone", func(t *testing.T) {
+		cases := []struct {
+			raw  string
+			want string
+		}{
+			{"probe_server: null\n", "probe_server must be a mapping"},
+			{"probe_server: {}\n", "probe_server: token must be non-empty"},
+			{"data: ''\nprobe_server: {token: s}\n", "data must specify"},
+			{"probe_server: {token: s}\noutputs: [{type: direct}]\n", "data must specify"},
+			{"probe_server: {token: s}\ngeodata: {output_key: main}\n", "geodata.output_key"},
+			{"probe_server: {token: s, extra: 1}\n", "field extra"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.want, func(t *testing.T) {
+				_, err := Parse([]byte(tc.raw))
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("Parse() error = %v, want substring %q", err, tc.want)
+				}
+			})
+		}
+	})
 }

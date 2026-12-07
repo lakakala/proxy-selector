@@ -173,9 +173,9 @@ jobs:
           rpms=( dist/*.rpm )
           tarballs=( dist/*.tar.gz )
           echo "Collected: ${#debs[@]} deb, ${#rpms[@]} rpm, ${#tarballs[@]} tar.gz"
-          test "${#debs[@]}" -eq 12
-          test "${#rpms[@]}" -eq 4
-          test "${#tarballs[@]}" -eq 16
+          test "${#debs[@]}" -eq 6
+          test "${#rpms[@]}" -eq 2
+          test "${#tarballs[@]}" -eq 8
 
           (
             cd dist

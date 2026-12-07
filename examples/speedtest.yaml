@@ -1,5 +1,5 @@
-# 使用目标机 probe-server 进行精确延迟、抖动与带宽测速的示例配置。
-# 部署前请先在目标机器启动 probe-server，并替换下方的 server、token 和订阅链接。
+# 使用目标机内置 probe_server 进行精确延迟、抖动与带宽测速的示例配置。
+# 部署前请先在目标机器启动配置了 probe_server 的 proxy-selector（见 examples/probe_server.yaml），并替换下方的 server、token 和订阅链接。
 data: ./data
 
 outputs:
