@@ -13,6 +13,7 @@ import (
 	"proxy-selector/internal/mixed"
 	"proxy-selector/internal/socks5"
 	"proxy-selector/internal/subscription"
+	"proxy-selector/internal/tcpforward"
 	"proxy-selector/internal/tproxy"
 	"proxy-selector/internal/vmessinput"
 )
@@ -340,6 +341,39 @@ input_groups:
 	}
 }
 
+func TestTCPForwardInputOptions(t *testing.T) {
+	cfg, err := parseTestConfig([]byte(`
+outputs: [{key: main, type: url, options: {url: https://example.test/nodes}}]
+input_groups:
+  - inputs:
+      - {type: tcp_forward, options: {listen: '127.0.0.1:2222', target: 'bastion.example.com:22'}}
+      - {type: tcp_forward, options: {listen: '[::]:4443', target: '[2001:db8::10]:443'}}
+    routers: [{type: all, output_key: main}]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := cfg.InputGroups[0].Inputs
+	first := tcpforward.Config{Listen: "127.0.0.1:2222", Target: "bastion.example.com:22"}
+	second := tcpforward.Config{Listen: "[::]:4443", Target: "[2001:db8::10]:443"}
+	if len(inputs) != 2 || inputs[0].Type != "tcp_forward" || inputs[0].Options != first || inputs[1].Options != second {
+		t.Fatalf("unexpected tcp_forward inputs: %+v", inputs)
+	}
+
+	legacy, err := parseTestConfig([]byte(`
+outputs: [{type: direct}]
+inputs:
+  - {type: tcp_forward, options: {listen: '127.0.0.1:0', target: '192.0.2.10:8080'}}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLegacy := tcpforward.Config{Listen: "127.0.0.1:0", Target: "192.0.2.10:8080"}
+	if got := legacy.InputGroups[0].Inputs; len(got) != 1 || got[0].Type != "tcp_forward" || got[0].Options != wantLegacy {
+		t.Fatalf("unexpected legacy tcp_forward inputs: %+v", got)
+	}
+}
+
 func TestStrategyOptions(t *testing.T) {
 	for name, option := range map[string]string{
 		"sticky":         "ttl: 3m",
@@ -368,7 +402,7 @@ func TestExampleConfigs(t *testing.T) {
 		"failover": {"failover"}, "outputs": {"sticky"}, "inputs": {"lowest_latency", "round_robin"},
 		"mihomo": {"lowest_latency", "failover"}, "detour_lowest_latency": {"lowest_latency"},
 		"speedtest": {"highest_bandwidth", "lowest_latency"},
-		"tproxy": nil, "detour": nil, "geodata": nil, "mixed_vmess": nil,
+		"tproxy": nil, "tcp_forward": nil, "detour": nil, "geodata": nil, "mixed_vmess": nil,
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg, err := Load(filepath.Join("..", "..", "examples", name+".yaml"))
@@ -600,6 +634,12 @@ func TestRejectInvalidConfig(t *testing.T) {
 		{"inputs: [{type: tproxy, options: {listen: '0.0.0.0:7893', network: both}}]", "tproxy.network"},
 		{"inputs: [{type: tproxy, options: {listen: '0.0.0.0:7893', udp_idle_timeout: 0s}}]", "tproxy.udp_idle_timeout"},
 		{"inputs: [{type: tproxy, options: {listen: '0.0.0.0:7893', username: a}}]", "field username"},
+		{"inputs: [{type: tcp_forward}]", "tcp_forward.listen"},
+		{"inputs: [{type: tcp_forward, options: {listen: '127.0.0.1:2222'}}]", "tcp_forward.target"},
+		{"inputs: [{type: tcp_forward, options: {listen: '127.0.0.1:2222', target: 'example.com:0'}}]", "nonzero numeric port"},
+		{"inputs: [{type: tcp_forward, options: {listen: '127.0.0.1:2222', target: '0.0.0.0:80'}}]", "concrete host"},
+		{"inputs: [{type: tcp_forward, options: {listen: '127.0.0.1:2222', target: 'example.com:22', username: a}}]", "field username"},
+		{"inputs: [{type: tcp_forward, options: {listen: '127.0.0.1:2222', server: 'example.com:22'}}]", "field server"},
 		{"inputs: [{type: http}]\nsocks5: {}", "inputs and top-level socks5 cannot both be configured"},
 		{"---\nsubscription: {url: https://example.test/another}", "single YAML document"},
 	}
