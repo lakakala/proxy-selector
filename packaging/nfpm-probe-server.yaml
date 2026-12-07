@@ -3,11 +3,11 @@ arch: "${ARCH}"
 platform: "linux"
 version: "${VERSION}"
 version_schema: semver
-release: "${RELEASE:-1}"
+release: "${RELEASE}"
 section: "net"
 priority: "optional"
-maintainer: "${MAINTAINER:-proxy-selector maintainers}"
-homepage: "${HOMEPAGE:-}"
+maintainer: "${MAINTAINER}"
+homepage: "${HOMEPAGE}"
 description: |
   Target-machine binary TCP speedtest probe server for proxy-selector
   Provides HMAC-SHA256 authenticated RTT, jitter, and download/upload
@@ -24,6 +24,7 @@ overrides:
 contents:
   - src: "${BINARY_PATH}"
     dst: /usr/bin/probe-server
+    expand: true
     file_info:
       mode: 0755
       owner: root

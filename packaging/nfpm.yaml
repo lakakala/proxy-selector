@@ -3,11 +3,11 @@ arch: "${ARCH}"
 platform: "linux"
 version: "${VERSION}"
 version_schema: semver
-release: "${RELEASE:-1}"
+release: "${RELEASE}"
 section: "net"
 priority: "optional"
-maintainer: "${MAINTAINER:-proxy-selector maintainers}"
-homepage: "${HOMEPAGE:-}"
+maintainer: "${MAINTAINER}"
+homepage: "${HOMEPAGE}"
 description: |
   Multi-protocol proxy router and upstream selector
   Routes SOCKS5, HTTP, and Linux TPROXY traffic across Shadowsocks, VLESS,
@@ -29,6 +29,7 @@ overrides:
 contents:
   - src: "${BINARY_PATH}"
     dst: /usr/bin/proxy-selector
+    expand: true
     file_info:
       mode: 0755
       owner: root
