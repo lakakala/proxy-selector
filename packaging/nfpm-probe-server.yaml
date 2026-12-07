@@ -13,6 +13,14 @@ description: |
   Provides HMAC-SHA256 authenticated RTT, jitter, and download/upload
   bandwidth measurements over a lightweight binary TCP protocol.
 
+deb:
+  compression: gzip
+
+overrides:
+  rpm:
+    depends:
+      - shadow-utils
+
 contents:
   - src: "${BINARY_PATH}"
     dst: /usr/bin/probe-server

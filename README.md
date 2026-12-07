@@ -238,20 +238,29 @@ go test -tags with_utls ./...
 go test -tags with_utls -race ./...
 ```
 
-## 安装包部署（deb / rpm）
+## 安装包部署（deb / rpm / tar.gz）
 
-推送 `v*` 标签（如 `v0.1.0`）后，[release.yml](.github/workflows/release.yml) 会自动构建 `proxy-selector` 与 `probe-server` 两个独立软件包的 `amd64` 与 `arm64` 架构 `.deb` 和 `.rpm` 包，并发布到 GitHub Releases（附带 `SHA256SUMS`）。
+推送 `v*` 标签（如 `v0.1.0`）后，[release.yml](.github/workflows/release.yml) 会在 `amd64` 与 `arm64` 双架构的 **Ubuntu 24.04**、**Ubuntu 26.04**、**Debian 11** 和 **Rocky Linux 9** 容器内分别独立编译、打包并完成真实包管理器安装验收，同时发布 `proxy-selector` 与 `probe-server` 的 `.deb`、`.rpm` 安装包与独立二进制 `.tar.gz` 压缩包（附带统一 `SHA256SUMS`）。
+
+| 发行版 | `DISTRO` 标识 | 安装包格式 | 架构 |
+| --- | --- | --- | --- |
+| Ubuntu 24.04 | `ubuntu24.04` | `.deb` | `amd64`、`arm64` |
+| Ubuntu 26.04 | `ubuntu26.04` | `.deb` | `amd64`、`arm64` |
+| Debian 11 | `debian11` | `.deb` | `amd64`、`arm64` |
+| Rocky Linux 9 | `rocky9` | `.rpm` | `amd64`、`arm64` |
 
 ```sh
-# proxy-selector（代理主机）
-sudo apt-get install ./proxy-selector_<version>-1_amd64.deb
-# 或 RHEL / Rocky / Alma / Fedora:
-sudo dnf install ./proxy-selector-<version>-1.x86_64.rpm
+# Ubuntu 24.04 / 26.04 / Debian 11（将 <version>、<distro> 与架构替换为实际值）
+sudo apt-get install ./proxy-selector_<version>-1~<distro>_amd64.deb
+sudo apt-get install ./probe-server_<version>-1~<distro>_amd64.deb
 
-# probe-server（目标测速机器）
-sudo apt-get install ./probe-server_<version>-1_amd64.deb
-# 或 RHEL / Rocky / Alma / Fedora:
-sudo dnf install ./probe-server-<version>-1.x86_64.rpm
+# Rocky Linux 9
+sudo dnf install ./proxy-selector-<version>-1.rocky9.x86_64.rpm
+sudo dnf install ./probe-server-<version>-1.rocky9.x86_64.rpm
+
+# 独立二进制压缩包（按需解压运行）
+tar -xzf proxy-selector_<version>_<distro>_amd64.tar.gz
+tar -xzf probe-server_<version>_<distro>_amd64.tar.gz
 ```
 
 `proxy-selector` 安装包包含：
@@ -277,10 +286,12 @@ sudo systemctl enable --now probe-server
 sudo journalctl -u probe-server -f
 ```
 
-本地如已安装 [nFPM](https://nfpm.goreleaser.com/)，也可直接构建全部安装包到 `dist/`（可通过 `TARGETS=probe-server` 仅打包单个组件）：
+本地如已安装 [nFPM](https://nfpm.goreleaser.com/)，也可直接构建全部安装包与 `.tar.gz` 到 `dist/`（支持通过 `TARGETS`、`ARCHES`、`DISTRO`、`PACKAGERS`、`BUILD_TARBALLS` 按需筛选）：
 
 ```sh
 ./packaging/package.sh v0.1.0
+# 例如仅打包 Ubuntu 24.04 amd64 的 deb 与 tar.gz：
+DISTRO=ubuntu24.04 ARCHES=amd64 PACKAGERS=deb ./packaging/package.sh v0.1.0
 ```
 
 ## 发布

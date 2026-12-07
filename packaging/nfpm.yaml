@@ -17,6 +17,15 @@ description: |
 depends:
   - ca-certificates
 
+deb:
+  compression: gzip
+
+overrides:
+  rpm:
+    depends:
+      - ca-certificates
+      - shadow-utils
+
 contents:
   - src: "${BINARY_PATH}"
     dst: /usr/bin/proxy-selector
