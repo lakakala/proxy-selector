@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -68,7 +67,7 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	defer cancel()
 	transport := s.transport(ctx)
 	defer transport.CloseIdleConnections()
-	proxy := forwardProxy(transport)
+	proxy := s.forwardProxy(transport)
 
 	var handlerLock sync.Mutex
 	var handlers sync.WaitGroup
@@ -129,6 +128,10 @@ func (s *Server) transport(serviceCtx context.Context) originTransport {
 }
 
 func forwardProxy(transport http.RoundTripper) *httputil.ReverseProxy {
+	return (&Server{}).forwardProxy(transport)
+}
+
+func (s *Server) forwardProxy(transport http.RoundTripper) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Transport: transport,
 		Rewrite: func(request *httputil.ProxyRequest) {
@@ -145,11 +148,19 @@ func forwardProxy(transport http.RoundTripper) *httputil.ReverseProxy {
 			addVia(response.Header, response.ProtoMajor, response.ProtoMinor)
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			if errors.Is(err, forward.ErrBlackhole) {
 				panic(http.ErrAbortHandler)
 			}
-			slog.Debug("HTTP proxy request failed", "error", err)
+			if !forward.IsLogged(err) {
+				s.Router.LogDebug("HTTP proxy request failed",
+					forward.SourceFromString(req.RemoteAddr),
+					"http",
+					"http_method", req.Method,
+					"destination", req.URL.Host,
+					"error", err,
+				)
+			}
 			http.Error(w, "unable to reach upstream", http.StatusBadGateway)
 		},
 	}
@@ -160,11 +171,20 @@ func addVia(header http.Header, major, minor int) {
 }
 
 func (s *Server) handle(w http.ResponseWriter, request *http.Request, proxy http.Handler) {
+	source := forward.SourceFromString(request.RemoteAddr)
 	if !s.authorized(request.Header.Get("Proxy-Authorization")) {
+		s.Router.LogAuthFailure(source, "http", request.Method, "invalid credentials")
 		w.Header().Set("Proxy-Authenticate", `Basic realm="proxy-selector"`)
 		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
+	reqCtx := forward.WithRequestMeta(request.Context(), forward.RequestMeta{
+		Source:        source,
+		InputProtocol: "http",
+		Username:      s.Username,
+		HTTPMethod:    request.Method,
+	})
+	request = request.WithContext(reqCtx)
 	if request.Method == http.MethodConnect {
 		s.connect(w, request)
 		return
@@ -219,18 +239,22 @@ func (s *Server) connect(w http.ResponseWriter, request *http.Request) {
 	}
 
 	ctx := request.Context()
-	upstream, err := s.Router.DialTCP(ctx, M.ParseSocksaddrHostPort(host, port))
+	dst := M.ParseSocksaddrHostPort(host, port)
+	upstream, err := s.Router.DialTCP(ctx, dst)
 	if errors.Is(err, forward.ErrBlackhole) {
 		panic(http.ErrAbortHandler)
 	}
 	if err != nil {
-		slog.Debug("HTTP CONNECT failed", "error", err)
+		if !forward.IsLogged(err) {
+			s.Router.LogDebug("HTTP CONNECT failed", forward.SourceFromString(request.RemoteAddr), "http", "http_method", request.Method, "destination", dst.String(), "error", err)
+		}
 		http.Error(w, "unable to reach upstream", http.StatusBadGateway)
 		return
 	}
 	defer upstream.Close()
 	client, buffered, err := http.NewResponseController(w).Hijack()
 	if err != nil {
+		s.Router.LogDebug("HTTP CONNECT hijack failed", forward.SourceFromString(request.RemoteAddr), "http", "http_method", request.Method, "destination", dst.String(), "error", err)
 		if errors.Is(err, http.ErrNotSupported) {
 			http.Error(w, "CONNECT requires HTTP/1.x", http.StatusHTTPVersionNotSupported)
 		}

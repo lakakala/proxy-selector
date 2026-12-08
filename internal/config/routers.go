@@ -19,6 +19,7 @@ type matcherFile struct {
 
 type routerFile struct {
 	matcherFile
+	ruleType  string
 	outputKey yaml.Node
 }
 
@@ -75,7 +76,11 @@ func registerRouter[Options any](name string, logical bool, build func(Options) 
 			if match == nil {
 				return routerFile{}, fmt.Errorf("router type %q returned a nil matcher", name)
 			}
-			return routerFile{matcherFile: matcherFile{match: match, required: required}, outputKey: wire.OutputKey}, nil
+			return routerFile{
+				matcherFile: matcherFile{match: match, required: required},
+				ruleType:    name,
+				outputKey:   wire.OutputKey,
+			}, nil
 		},
 	}
 	return nil
@@ -151,5 +156,5 @@ func (file *routerFile) parse(outputIndex map[string]int) (routing.Rule, error) 
 	if !exists {
 		return routing.Rule{}, fmt.Errorf("output_key references unknown output %q", key)
 	}
-	return routing.Rule{Match: file.match, OutputIndex: index}, nil
+	return routing.Rule{Type: file.ruleType, Match: file.match, OutputIndex: index}, nil
 }

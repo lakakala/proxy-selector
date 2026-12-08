@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/netip"
 	"sync"
@@ -105,8 +104,8 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 			stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 			defer stop()
 			err := s.handle(ctx, conn)
-			if err != nil && !errors.Is(err, io.EOF) && ctx.Err() == nil {
-				slog.Debug("SOCKS5 request failed", "error", err)
+			if err != nil && !forward.IsLogged(err) && !errors.Is(err, io.EOF) && ctx.Err() == nil {
+				s.Router.LogDebug("SOCKS5 request failed", forward.SourceFromAddr(conn.RemoteAddr()), "socks5", "error", err)
 			}
 		})
 	}
@@ -121,7 +120,8 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) error {
 	if err := conn.SetDeadline(time.Now().Add(s.HandshakeTimeout)); err != nil {
 		return err
 	}
-	if err := s.negotiate(conn); err != nil {
+	username, err := s.negotiate(conn)
+	if err != nil {
 		return err
 	}
 	var header [3]byte
@@ -140,25 +140,25 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) error {
 		if destination.Port == 0 {
 			return writeReply(conn, replyAddress, emptyBound)
 		}
-		return s.handleTCP(ctx, conn, destination)
+		return s.handleTCP(ctx, conn, destination, username)
 	case udpAssociate:
-		return s.handleUDP(ctx, conn)
+		return s.handleUDP(ctx, conn, username)
 	default:
 		return writeReply(conn, replyCommand, emptyBound)
 	}
 }
 
-func (s *Server) negotiate(conn net.Conn) error {
+func (s *Server) negotiate(conn net.Conn) (string, error) {
 	var header [2]byte
 	if _, err := io.ReadFull(conn, header[:]); err != nil {
-		return err
+		return "", err
 	}
 	if header[0] != version5 {
-		return errors.New("invalid SOCKS5 greeting version")
+		return "", errors.New("invalid SOCKS5 greeting version")
 	}
 	methods := make([]byte, header[1])
 	if _, err := io.ReadFull(conn, methods); err != nil {
-		return err
+		return "", err
 	}
 	want := byte(noAuth)
 	if s.Username != "" {
@@ -166,45 +166,53 @@ func (s *Server) negotiate(conn net.Conn) error {
 	}
 	if !bytes.Contains(methods, []byte{want}) {
 		_, _ = conn.Write([]byte{version5, noMethods})
-		return errors.New("no acceptable SOCKS5 authentication method")
+		err := errors.New("no acceptable SOCKS5 authentication method")
+		if want == userPassword {
+			s.Router.LogAuthFailure(forward.SourceFromAddr(conn.RemoteAddr()), "socks5", "", "no acceptable authentication method")
+			return "", forward.MarkLogged(err)
+		}
+		return "", err
 	}
 	if _, err := conn.Write([]byte{version5, want}); err != nil {
-		return err
+		return "", err
 	}
 	if want == userPassword {
 		return s.authenticate(conn)
 	}
-	return nil
+	return "", nil
 }
 
-func (s *Server) authenticate(conn net.Conn) error {
+func (s *Server) authenticate(conn net.Conn) (string, error) {
 	var header [2]byte
 	if _, err := io.ReadFull(conn, header[:]); err != nil {
-		return err
+		return "", err
 	}
 	if header[0] != authVersion {
-		return errors.New("invalid SOCKS5 authentication version")
+		return "", errors.New("invalid SOCKS5 authentication version")
 	}
 	user := make([]byte, header[1])
 	if _, err := io.ReadFull(conn, user); err != nil {
-		return err
+		return "", err
 	}
 	var length [1]byte
 	if _, err := io.ReadFull(conn, length[:]); err != nil {
-		return err
+		return "", err
 	}
 	password := make([]byte, length[0])
 	if _, err := io.ReadFull(conn, password); err != nil {
-		return err
+		return "", err
 	}
 	userOK := subtle.ConstantTimeCompare(user, []byte(s.Username))
 	passwordOK := subtle.ConstantTimeCompare(password, []byte(s.Password))
 	if userOK&passwordOK != 1 {
 		_, _ = conn.Write([]byte{authVersion, 1})
-		return errors.New("SOCKS5 authentication failed")
+		s.Router.LogAuthFailure(forward.SourceFromAddr(conn.RemoteAddr()), "socks5", "", "invalid credentials")
+		return "", forward.MarkLogged(errors.New("SOCKS5 authentication failed"))
 	}
-	_, err := conn.Write([]byte{authVersion, 0})
-	return err
+	if _, err := conn.Write([]byte{authVersion, 0}); err != nil {
+		return "", err
+	}
+	return string(user), nil
 }
 
 func writeReply(w io.Writer, code byte, bound M.Socksaddr) error {
@@ -217,11 +225,16 @@ func writeReply(w io.Writer, code byte, bound M.Socksaddr) error {
 	return err
 }
 
-func (s *Server) handleTCP(ctx context.Context, client net.Conn, dst M.Socksaddr) error {
+func (s *Server) handleTCP(ctx context.Context, client net.Conn, dst M.Socksaddr, username string) error {
 	if err := client.SetDeadline(time.Time{}); err != nil {
 		return err
 	}
-	upstream, err := s.Router.DialTCP(ctx, dst)
+	reqCtx := forward.WithRequestMeta(ctx, forward.RequestMeta{
+		Source:        forward.SourceFromAddr(client.RemoteAddr()),
+		InputProtocol: "socks5",
+		Username:      username,
+	})
+	upstream, err := s.Router.DialTCP(reqCtx, dst)
 	if errors.Is(err, forward.ErrBlackhole) {
 		return nil
 	}

@@ -26,7 +26,7 @@ type ipResolution struct {
 // A no-resolve rule can use an existing result without triggering a lookup.
 func (r Request) TargetIP(noResolve bool) netip.Addr {
 	if r.ip == nil {
-		return literalIP(r.Destination)
+		return LiteralIP(r.Destination)
 	}
 	if r.ip.address.IsValid() || noResolve || r.ip.attempted || r.Destination.Fqdn == "" {
 		return r.ip.address
@@ -71,7 +71,7 @@ func preferredIP(ips []netip.Addr) netip.Addr {
 }
 
 func (r Request) Domain() string {
-	if literalIP(r.Destination).IsValid() {
+	if LiteralIP(r.Destination).IsValid() {
 		return ""
 	}
 	return NormalizeDomain(r.Destination.Fqdn)
@@ -81,7 +81,8 @@ func NormalizeDomain(domain string) string {
 	return strings.ToLower(strings.TrimSuffix(domain, "."))
 }
 
-func literalIP(destination M.Socksaddr) netip.Addr {
+// LiteralIP returns the destination's unmapped literal IP if it does not require DNS resolution.
+func LiteralIP(destination M.Socksaddr) netip.Addr {
 	ip := destination.Addr
 	if !ip.IsValid() {
 		ip, _ = netip.ParseAddr(strings.TrimSuffix(destination.Fqdn, "."))

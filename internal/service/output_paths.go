@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"iter"
+	"slices"
 
 	"proxy-selector/internal/outbound"
 	"proxy-selector/internal/strategy"
@@ -27,7 +28,8 @@ func (g *outputGraph) detourPaths(ctx context.Context, index int, node outbound.
 		for path := range planner.paths(ctx, index, node.Config.Host, node.DetourNetworks(networks)) {
 			onSuccess := g.wrapCallback(path.OnSuccess)
 			onFailure := g.wrapCallback(path.OnFailure)
-			if !yield(outbound.Path{Dialer: node.Via(path.Dialer), OnSuccess: onSuccess, OnFailure: onFailure}) {
+			nodes := append(slices.Clone(path.Nodes), node.Config.Label())
+			if !yield(outbound.Path{Dialer: node.Via(path.Dialer), Nodes: nodes, OnSuccess: onSuccess, OnFailure: onFailure}) {
 				return
 			}
 		}
@@ -108,7 +110,7 @@ func (p *pathPlanner) paths(ctx context.Context, index int, host string, network
 				}
 			}
 			if node.Detour == nil {
-				if !yield(outbound.Path{Dialer: node.Dialer, OnSuccess: selfSuccess, OnFailure: selfFailure}) {
+				if !yield(outbound.Path{Dialer: node.Dialer, Nodes: []string{node.Config.Label()}, OnSuccess: selfSuccess, OnFailure: selfFailure}) {
 					return
 				}
 				continue
@@ -117,7 +119,8 @@ func (p *pathPlanner) paths(ctx context.Context, index int, host string, network
 			for prefix := range p.paths(ctx, previous, node.Config.Host, node.DetourNetworks(networks)) {
 				onSuccess := combinePathCallbacks(prefix.OnSuccess, selfSuccess)
 				onFailure := combinePathCallbacks(prefix.OnFailure, selfFailure)
-				if !yield(outbound.Path{Dialer: node.Via(prefix.Dialer), OnSuccess: onSuccess, OnFailure: onFailure}) {
+				nodes := append(slices.Clone(prefix.Nodes), node.Config.Label())
+				if !yield(outbound.Path{Dialer: node.Via(prefix.Dialer), Nodes: nodes, OnSuccess: onSuccess, OnFailure: onFailure}) {
 					return
 				}
 			}

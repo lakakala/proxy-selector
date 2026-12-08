@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"sync"
 
@@ -30,8 +29,8 @@ func (e *endpoint) serveTCP(ctx context.Context) error {
 		}
 		streams.Go(func() {
 			defer client.Close()
-			if err := e.forwardTCP(ctx, client); err != nil && ctx.Err() == nil {
-				slog.Debug("TPROXY TCP forwarding failed", "client", client.RemoteAddr(), "destination", client.LocalAddr(), "error", err)
+			if err := e.forwardTCP(ctx, client); err != nil && !forward.IsLogged(err) && ctx.Err() == nil {
+				e.router.LogDebug("TPROXY TCP forwarding failed", forward.SourceFromAddr(client.RemoteAddr()), "tproxy", "destination", client.LocalAddr().String(), "error", err)
 			}
 		})
 	}
@@ -42,7 +41,14 @@ func (e *endpoint) forwardTCP(ctx context.Context, client net.Conn) error {
 	if !destination.IsIP() || destination.Addr.IsUnspecified() || destination.Port == 0 {
 		return errors.New("invalid TPROXY TCP original destination")
 	}
-	upstream, err := e.router.DialTCP(ctx, destination)
+	reqCtx := forward.WithRequestMeta(ctx, forward.RequestMeta{
+		Source:        forward.SourceFromAddr(client.RemoteAddr()),
+		InputProtocol: "tproxy",
+	})
+	upstream, err := e.router.DialTCP(reqCtx, destination)
+	if errors.Is(err, forward.ErrBlackhole) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

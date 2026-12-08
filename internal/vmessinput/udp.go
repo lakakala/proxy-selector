@@ -3,8 +3,8 @@ package vmessinput
 import (
 	"bytes"
 	"context"
-	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -22,7 +22,7 @@ const (
 	udpBufferSize         = 64 * 1024
 )
 
-func (h *vmessHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, _ M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+func (h *vmessHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	if !h.admit() {
 		_ = conn.Close()
 		if onClose != nil {
@@ -48,6 +48,7 @@ func (h *vmessHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketC
 
 	relay := &udpRelay{
 		client:      conn,
+		source:      forward.SourceFromSocksaddr(source),
 		router:      h.router,
 		idleTimeout: h.udpIdleTimeout,
 		touch:       touchSession,
@@ -79,7 +80,7 @@ func (h *vmessHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketC
 		dst, err := conn.ReadPacket(packet)
 		if err != nil {
 			if sessionCtx.Err() == nil {
-				slog.Debug("VMess UDP read ended", "error", err)
+				h.router.LogDebug("VMess UDP read ended", relay.source, "vmess", "error", err)
 			}
 			return
 		}
@@ -98,6 +99,7 @@ func (h *vmessHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketC
 type udpRelay struct {
 	client      N.PacketConn
 	writeTo     net.PacketConn
+	source      netip.AddrPort
 	router      forward.Router
 	idleTimeout time.Duration
 	touch       func()
@@ -141,7 +143,11 @@ func (r *udpRelay) forwardPath(parent context.Context, dst M.Socksaddr, packets 
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
-	upstream, err := r.router.OpenUDP(ctx, dst, first)
+	reqCtx := forward.WithRequestMeta(ctx, forward.RequestMeta{
+		Source:        r.source,
+		InputProtocol: "vmess",
+	})
+	upstream, err := r.router.OpenUDP(reqCtx, dst, first)
 	if err != nil {
 		return
 	}

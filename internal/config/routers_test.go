@@ -1,8 +1,10 @@
 package config
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -235,5 +237,62 @@ func TestRejectInvalidLogicalConditions(t *testing.T) {
 				t.Fatalf("error = %v, want %q", err, tt.want)
 			}
 		})
+	}
+}
+
+type staticResolver map[string][]netip.Addr
+
+func (r staticResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
+	if ips, ok := r[host]; ok {
+		return ips, nil
+	}
+	return nil, errors.New("not found")
+}
+
+func TestResolveMatchReturnsRuleMetadataAndResolvedIP(t *testing.T) {
+	const body = `
+outputs:
+  - {key: direct, type: direct}
+  - {key: main, type: url, options: {url: https://example.test/nodes}}
+input_groups:
+  - inputs: [{type: socks5}]
+    routers:
+      - {type: domain_suffix, options: {domains: ["direct.example"]}, output_key: direct}
+      - {type: cidr, options: {cidrs: ["198.51.100.0/24"]}, output_key: direct}
+      - {type: all, output_key: main}
+`
+	cfg, err := parseTestConfig([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := cfg.InputGroups[0].Routers
+
+	// Domain rule matches without triggering DNS resolution.
+	match, ok := rules.ResolveMatch(routing.Request{
+		Protocol:    strategy.TCP,
+		Destination: M.ParseSocksaddrHostPort("api.direct.example", 443),
+		Resolver:    staticResolver{"api.direct.example": {netip.MustParseAddr("198.51.100.10")}},
+	})
+	if !ok || match.RuleIndex != 0 || match.RuleType != "domain_suffix" || cfg.Outputs[match.OutputIndex].Key != "direct" || match.ResolvedIP.IsValid() {
+		t.Fatalf("domain match = %+v, ok=%v", match, ok)
+	}
+
+	// CIDR rule resolves domain and records ResolvedIP.
+	match, ok = rules.ResolveMatch(routing.Request{
+		Protocol:    strategy.TCP,
+		Destination: M.ParseSocksaddrHostPort("resolved.example", 443),
+		Resolver:    staticResolver{"resolved.example": {netip.MustParseAddr("198.51.100.42")}},
+	})
+	if !ok || match.RuleIndex != 1 || match.RuleType != "cidr" || match.ResolvedIP != netip.MustParseAddr("198.51.100.42") {
+		t.Fatalf("cidr resolved match = %+v, ok=%v", match, ok)
+	}
+
+	// Literal IP does not mark ResolvedIP as DNS-resolved.
+	match, ok = rules.ResolveMatch(routing.Request{
+		Protocol:    strategy.TCP,
+		Destination: M.ParseSocksaddrHostPort("198.51.100.99", 443),
+	})
+	if !ok || match.RuleIndex != 1 || match.RuleType != "cidr" || match.ResolvedIP.IsValid() {
+		t.Fatalf("literal ip match = %+v, ok=%v", match, ok)
 	}
 }

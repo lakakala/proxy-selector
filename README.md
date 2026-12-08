@@ -227,6 +227,26 @@ routers:
 
 完整配置项见 [examples/probe_server.yaml](examples/probe_server.yaml)，支持 `listen`（默认 `:9090`）、`token`（必填）、`max_conns`、`max_download_bytes`、`max_download_duration`、`max_upload_bytes`、`max_upload_duration`、`max_ping_count`、`idle_timeout`。
 
+## 日志
+
+默认无需任何配置即在 `INFO` / `WARN` 级别输出结构化访问日志，覆盖全部代理入口（`socks5`、`http`、`mixed`、`vmess`、`tcp_forward`、`tproxy`）的 TCP 与 UDP 请求：
+
+- **默认输出事件**：
+  - `request connected`（`INFO`）：路由并建立上游连接成功
+  - `request blocked`（`INFO`）：请求命中 `blackhole` 出口被拦截
+  - `request failed`（`WARN`）：无匹配路由或全部候选节点/路径建连失败
+  - `proxy authentication failed`（`WARN`）：SOCKS5 / HTTP / Mixed 代理认证失败
+- **核心字段**：`input`、`input_protocol`（`mixed` 入口区分实际协商的 `socks5`/`http`）、`http_method`、`input_group`、`protocol`（`tcp`/`udp`）、`source_ip`、`source_port`、`username`（启用认证时）、`domain`（请求携带域名时）、`destination`、`destination_ip`（纯 IP 请求时）、`resolved_ip`（路由规则触发 DNS 解析时）、`rule`（命中规则索引与类型，如 `routers[0]:domain_suffix`）、`output_key`、`node`、`detour_chain`（多跳链路，如 `Relay-HK -> Exit-US`）、`attempts`（故障切换重试次数）、`dial_duration`、`error`。
+- **调试模式（`-debug` 或 `log.level: debug`）**：额外输出连接关闭统计 `connection closed`（`duration`、`upload_bytes`、`download_bytes`）、故障切换单次尝试明细 `upstream dial attempt failed`、握手/协议诊断日志与单节点完整探测明细。
+
+可在 `config.yaml` 顶层添加可选 `log` 配置块调整日志级别和输出格式（命令行 `-debug` 优先于 `log.level`）：
+
+```yaml
+log:
+  level: info   # debug | info | warn | error（默认 info）
+  format: text  # text | json（默认 text）
+```
+
 ## 验证
 
 ```sh

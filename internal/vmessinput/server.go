@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"sync"
 	"time"
@@ -143,8 +142,8 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 			})
 			source := M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap()
 			err := service.NewConnection(connCtx, conn, source, nil)
-			if err != nil && !errors.Is(err, io.EOF) && ctx.Err() == nil {
-				slog.Debug("VMess request failed", "error", err)
+			if err != nil && !forward.IsLogged(err) && !errors.Is(err, io.EOF) && ctx.Err() == nil {
+				s.Router.LogDebug("VMess request failed", forward.SourceFromSocksaddr(source), "vmess", "error", err)
 			}
 		})
 	}
@@ -175,7 +174,7 @@ func (h *vmessHandler) wait() {
 	h.workers.Wait()
 }
 
-func (h *vmessHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _ M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+func (h *vmessHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	if !h.admit() {
 		_ = conn.Close()
 		if onClose != nil {
@@ -202,15 +201,16 @@ func (h *vmessHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _ M.S
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 
-	upstream, err := h.router.DialTCP(ctx, dst)
+	reqCtx := forward.WithRequestMeta(ctx, forward.RequestMeta{
+		Source:        forward.SourceFromSocksaddr(source),
+		InputProtocol: "vmess",
+	})
+	upstream, err := h.router.DialTCP(reqCtx, dst)
 	if errors.Is(err, forward.ErrBlackhole) {
 		return
 	}
 	if err != nil {
 		closeErr = err
-		if ctx.Err() == nil {
-			slog.Debug("VMess TCP forward failed", "destination", dst, "error", err)
-		}
 		return
 	}
 	defer upstream.Close()

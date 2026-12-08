@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -65,7 +64,11 @@ func (e *endpoint) serveUDP(ctx context.Context) error {
 		}
 		destination, err := originalDestination(control[:controlSize], flags)
 		if err != nil {
-			slog.Debug("TPROXY UDP datagram dropped", "client", client, "error", err)
+			var normalized netip.AddrPort
+			if client.IsValid() {
+				normalized = netip.AddrPortFrom(client.Addr().Unmap(), client.Port())
+			}
+			e.router.LogDebug("TPROXY UDP datagram dropped", normalized, "tproxy", "error", err)
 			continue
 		}
 		if !client.IsValid() || client.Port() == 0 {
@@ -135,8 +138,8 @@ func (f *udpFlows) dispatch(ctx context.Context, flow udpFlow, payload []byte) {
 			f.mu.Lock()
 			delete(f.pending, flow)
 			f.mu.Unlock()
-			if err != nil && ctx.Err() == nil {
-				slog.Debug("TPROXY UDP forwarding failed", "client", flow.client, "destination", flow.destination, "error", err)
+			if err != nil && !forward.IsLogged(err) && ctx.Err() == nil {
+				f.router.LogDebug("TPROXY UDP forwarding failed", flow.client, "tproxy", "destination", flow.destination.String(), "error", err)
 			}
 		})
 	}
@@ -161,7 +164,14 @@ func (f *udpFlows) forwardFlow(parent context.Context, flow udpFlow, packets <-c
 	}
 	defer reply.Close()
 	destination := M.SocksaddrFromNetIP(flow.destination)
-	upstream, err := f.router.OpenUDP(ctx, destination, first)
+	reqCtx := forward.WithRequestMeta(ctx, forward.RequestMeta{
+		Source:        flow.client,
+		InputProtocol: "tproxy",
+	})
+	upstream, err := f.router.OpenUDP(reqCtx, destination, first)
+	if errors.Is(err, forward.ErrBlackhole) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

@@ -4,6 +4,11 @@
 
 data: /var/lib/proxy-selector
 
+# 可选日志配置（默认 level: info，format: text；命令行 -debug 会覆盖 level）
+# log:
+#   level: info   # debug | info | warn | error
+#   format: text  # text | json
+
 # 内置测速服务端示例（按需取消注释；也可省略下方 outputs 与 input_groups 仅运行测速服务端）：
 # probe_server:
 #   listen: "0.0.0.0:9090"

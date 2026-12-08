@@ -20,6 +20,7 @@ import (
 
 type Config struct {
 	DataDir         string
+	Log             LogConfig
 	InputGroups     []InputGroup
 	Outputs         []Output
 	Geodata         geodata.Config
@@ -30,6 +31,7 @@ type Config struct {
 
 type configFile struct {
 	Data         yaml.Node           `yaml:"data"`
+	Log          *logFile            `yaml:"log"`
 	SOCKS5       *legacySOCKS5       `yaml:"socks5"`
 	Inputs       []*inputFile        `yaml:"inputs"`
 	Subscription subscription.Config `yaml:"subscription"`
@@ -60,6 +62,7 @@ func Load(path string) (Config, error) {
 
 func Parse(body []byte) (Config, error) {
 	var header struct {
+		Log          yaml.Node `yaml:"log"`
 		SOCKS5       yaml.Node `yaml:"socks5"`
 		Inputs       yaml.Node `yaml:"inputs"`
 		Subscription yaml.Node `yaml:"subscription"`
@@ -70,6 +73,9 @@ func Parse(body []byte) (Config, error) {
 	}
 	if err := yaml.Unmarshal(body, &header); err != nil {
 		return Config{}, err
+	}
+	if header.Log.Kind != 0 && header.Log.Kind != yaml.MappingNode && header.Log.ShortTag() != "!!null" {
+		return Config{}, errors.New("log must be a mapping")
 	}
 	if header.Selection.Kind != 0 {
 		return Config{}, errors.New("top-level selection has moved to outputs[].selection")
@@ -128,6 +134,10 @@ func Parse(body []byte) (Config, error) {
 	if dataDir != "" {
 		cleanDataDir = filepath.Clean(dataDir)
 	}
+	logCfg, err := wire.Log.parse()
+	if err != nil {
+		return Config{}, err
+	}
 	var probeServer *speedtest.ServerConfig
 	if wire.ProbeServer != nil {
 		if err := wire.ProbeServer.config.Validate(); err != nil {
@@ -144,7 +154,7 @@ func Parse(body []byte) (Config, error) {
 		if _, err := wire.Geodata.resolveOutput(nil, nil); err != nil {
 			return Config{}, err
 		}
-		return Config{DataDir: cleanDataDir, Geodata: geo, ProbeServer: probeServer}, nil
+		return Config{DataDir: cleanDataDir, Log: logCfg, Geodata: geo, ProbeServer: probeServer}, nil
 	}
 	outputs, err := parseOutputs(wire.Outputs, wire.Subscription)
 	if err != nil {
@@ -161,7 +171,7 @@ func Parse(body []byte) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	cfg := Config{DataDir: cleanDataDir, Outputs: outputs, Geodata: geo, GeoOutputIndex: geoOutput, ProbeServer: probeServer}
+	cfg := Config{DataDir: cleanDataDir, Log: logCfg, Outputs: outputs, Geodata: geo, GeoOutputIndex: geoOutput, ProbeServer: probeServer}
 	if grouped {
 		cfg.InputGroups, err = parseInputGroups(wire.InputGroups, outputIndex, &cfg.GeoRequirements)
 		if err != nil {

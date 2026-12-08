@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -27,33 +28,73 @@ const (
 )
 
 type Router struct {
-	Select func(routing.Request) (strategy.Selection, error)
+	Select         func(routing.Request) (strategy.Selection, error)
+	SelectWithMeta func(routing.Request) (strategy.Selection, RouteMeta, error)
+	Input          *InputMeta
 }
 
 // ErrBlackhole tells an input to discard the request at its protocol boundary.
 var ErrBlackhole = errors.New("blocked by blackhole output")
 
-func (r Router) DialTCP(ctx context.Context, dst M.Socksaddr) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, dialBudget)
-	defer cancel()
-	selected, err := r.Select(routing.Request{Protocol: strategy.TCP, Destination: dst, Context: ctx})
-	if err != nil {
-		return nil, err
+func (r Router) selectRoute(req routing.Request) (strategy.Selection, RouteMeta, error) {
+	if r.SelectWithMeta != nil {
+		return r.SelectWithMeta(req)
 	}
-	return tryNodes(ctx, selected, outbound.NetworkTCP, func(ctx context.Context, dialer outbound.Dialer) (net.Conn, error) {
+	if r.Select == nil {
+		return strategy.Selection{}, RouteMeta{RuleIndex: -1}, errors.New("no route selector configured")
+	}
+	selected, err := r.Select(req)
+	return selected, RouteMeta{RuleIndex: -1}, err
+}
+
+func (r Router) DialTCP(ctx context.Context, dst M.Socksaddr) (net.Conn, error) {
+	dialStart := time.Now()
+	reqMeta := RequestMetaFromContext(ctx)
+	dialCtx, cancel := context.WithTimeout(ctx, dialBudget)
+	defer cancel()
+	selected, routeMeta, err := r.selectRoute(routing.Request{Protocol: strategy.TCP, Destination: dst, Context: dialCtx})
+	baseAttrs := r.baseRequestAttrs(strategy.TCP, dst, reqMeta, routeMeta)
+	if err != nil {
+		if errors.Is(err, ErrBlackhole) {
+			r.logBlocked(ctx, baseAttrs)
+			return nil, ErrBlackhole
+		}
+		r.logFailed(ctx, baseAttrs, 0, time.Since(dialStart), errors.Is(ctx.Err(), context.Canceled), err)
+		return nil, MarkLogged(err)
+	}
+	conn, trace, err := tryNodes(dialCtx, selected, outbound.NetworkTCP, func(ctx context.Context, dialer outbound.Dialer) (net.Conn, error) {
 		return dialer.DialTCP(ctx, dst)
+	}, func(nodes []string, attempt int, duration time.Duration, attemptErr error) {
+		r.logAttemptFailure(ctx, baseAttrs, nodes, attempt, duration, attemptErr)
 	})
+	if err != nil {
+		r.logFailed(ctx, baseAttrs, trace.Attempts, time.Since(dialStart), errors.Is(ctx.Err(), context.Canceled), err)
+		return nil, MarkLogged(err)
+	}
+	r.logConnected(ctx, baseAttrs, trace.Nodes, trace.Attempts, time.Since(dialStart))
+	if !r.isInternal() && slog.Default().Enabled(ctx, slog.LevelDebug) {
+		return wrapTrackedConn(conn, appendNodeAttrs(baseAttrs, trace.Nodes)), nil
+	}
+	return conn, nil
 }
 
 // OpenUDP sends the first datagram as part of selecting an upstream path.
 func (r Router) OpenUDP(ctx context.Context, dst M.Socksaddr, payload []byte) (net.PacketConn, error) {
-	ctx, cancel := context.WithTimeout(ctx, dialBudget)
+	dialStart := time.Now()
+	reqMeta := RequestMetaFromContext(ctx)
+	dialCtx, cancel := context.WithTimeout(ctx, dialBudget)
 	defer cancel()
-	selected, err := r.Select(routing.Request{Protocol: strategy.UDP, Destination: dst, Context: ctx})
+	selected, routeMeta, err := r.selectRoute(routing.Request{Protocol: strategy.UDP, Destination: dst, Context: dialCtx})
+	baseAttrs := r.baseRequestAttrs(strategy.UDP, dst, reqMeta, routeMeta)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, ErrBlackhole) {
+			r.logBlocked(ctx, baseAttrs)
+			return nil, ErrBlackhole
+		}
+		r.logFailed(ctx, baseAttrs, 0, time.Since(dialStart), errors.Is(ctx.Err(), context.Canceled), err)
+		return nil, MarkLogged(err)
 	}
-	return tryNodes(ctx, selected, outbound.NetworkUDP, func(ctx context.Context, dialer outbound.Dialer) (net.PacketConn, error) {
+	conn, trace, err := tryNodes(dialCtx, selected, outbound.NetworkUDP, func(ctx context.Context, dialer outbound.Dialer) (net.PacketConn, error) {
 		conn, err := dialer.DialUDP(ctx, dst)
 		if err != nil {
 			return nil, err
@@ -63,7 +104,18 @@ func (r Router) OpenUDP(ctx context.Context, dst M.Socksaddr, payload []byte) (n
 			return nil, err
 		}
 		return conn, nil
+	}, func(nodes []string, attempt int, duration time.Duration, attemptErr error) {
+		r.logAttemptFailure(ctx, baseAttrs, nodes, attempt, duration, attemptErr)
 	})
+	if err != nil {
+		r.logFailed(ctx, baseAttrs, trace.Attempts, time.Since(dialStart), errors.Is(ctx.Err(), context.Canceled), err)
+		return nil, MarkLogged(err)
+	}
+	r.logConnected(ctx, baseAttrs, trace.Nodes, trace.Attempts, time.Since(dialStart))
+	if !r.isInternal() && slog.Default().Enabled(ctx, slog.LevelDebug) {
+		return wrapTrackedPacketConn(conn, len(payload), appendNodeAttrs(baseAttrs, trace.Nodes)), nil
+	}
+	return conn, nil
 }
 
 func SendUDP(ctx context.Context, conn net.PacketConn, dst net.Addr, payload []byte) error {
@@ -96,15 +148,22 @@ func writeDatagram(ctx context.Context, conn net.PacketConn, dst net.Addr, paylo
 
 func tryNodes[T io.Closer](ctx context.Context, selection strategy.Selection, network outbound.Networks,
 	open func(context.Context, outbound.Dialer) (T, error),
-) (T, error) {
+	onAttemptFail func(nodes []string, attempt int, duration time.Duration, err error),
+) (T, outbound.PathTrace, error) {
 	var zero T
 	var lastErr error
+	totalAttempts := 0
 	for _, candidate := range selection.Candidates {
 		if ctx.Err() != nil {
 			break
 		}
 		attempt, cancel := context.WithTimeout(ctx, attemptTimeout)
-		conn, err := outbound.TryPaths(attempt, candidate.Node, network, false, open)
+		conn, trace, err := outbound.TryPathsTrace(attempt, candidate.Node, network, false, open, func(nodes []string, duration time.Duration, attemptErr error) {
+			totalAttempts++
+			if onAttemptFail != nil && !errors.Is(ctx.Err(), context.Canceled) {
+				onAttemptFail(nodes, totalAttempts, duration, attemptErr)
+			}
+		})
 		cancel()
 		if err != nil {
 			if selection.OnFailure != nil && !errors.Is(ctx.Err(), context.Canceled) {
@@ -113,18 +172,19 @@ func tryNodes[T io.Closer](ctx context.Context, selection strategy.Selection, ne
 			lastErr = err
 			continue
 		}
+		totalAttempts++
 		if selection.OnSuccess != nil {
 			selection.OnSuccess(candidate)
 		}
-		return conn, nil
+		return conn, outbound.PathTrace{Nodes: trace.Nodes, Attempts: totalAttempts}, nil
 	}
 	if lastErr != nil {
-		return zero, fmt.Errorf("all attempted nodes failed: %w", lastErr)
+		return zero, outbound.PathTrace{Attempts: totalAttempts}, fmt.Errorf("all attempted nodes failed: %w", lastErr)
 	}
 	if err := ctx.Err(); err != nil {
-		return zero, err
+		return zero, outbound.PathTrace{Attempts: totalAttempts}, err
 	}
-	return zero, errors.New("no healthy upstream node")
+	return zero, outbound.PathTrace{Attempts: totalAttempts}, errors.New("no healthy upstream node")
 }
 
 // RelayTCP uses clientInput to preserve bytes buffered by the entry protocol

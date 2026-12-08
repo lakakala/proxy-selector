@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -142,7 +141,7 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 				stopConn()
 				_ = conn.Close()
 				if !errors.Is(err, io.EOF) && ctx.Err() == nil {
-					slog.Debug("mixed protocol sniff failed", "error", err)
+					s.Router.LogDebug("mixed protocol sniff failed", forward.SourceFromAddr(conn.RemoteAddr()), "", "error", err)
 				}
 				return
 			}
@@ -155,8 +154,8 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 			if first[0] == socks5Version {
 				defer conn.Close()
 				defer stopConn()
-				if err := socksServer.HandleConn(ctx, wrapped); err != nil && !errors.Is(err, io.EOF) && ctx.Err() == nil {
-					slog.Debug("mixed SOCKS5 request failed", "error", err)
+				if err := socksServer.HandleConn(ctx, wrapped); err != nil && !forward.IsLogged(err) && !errors.Is(err, io.EOF) && ctx.Err() == nil {
+					s.Router.LogDebug("mixed SOCKS5 request failed", forward.SourceFromAddr(conn.RemoteAddr()), "socks5", "error", err)
 				}
 				return
 			}

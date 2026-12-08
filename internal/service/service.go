@@ -55,21 +55,33 @@ func Listen(ctx context.Context, cfg config.Config) (*Service, error) {
 				return nil, fmt.Errorf("input_groups[%d] requires inputs and routers", i)
 			}
 			outputs = append(outputs, group.Routers.OutputIndices()...)
-			router := forward.Router{Select: func(request routing.Request) (strategy.Selection, error) {
+			selectWithMeta := func(request routing.Request) (strategy.Selection, forward.RouteMeta, error) {
 				request.Geodata = store.Snapshot()
-				index, ok := group.Routers.Resolve(request)
+				match, ok := group.Routers.ResolveMatch(request)
 				if !ok {
-					return strategy.Selection{}, errors.New("no matching route")
+					return strategy.Selection{}, forward.RouteMeta{RuleIndex: -1}, errors.New("no matching route")
 				}
-				if cfg.Outputs[index].Type == config.OutputBlackhole {
-					return strategy.Selection{}, forward.ErrBlackhole
+				output := cfg.Outputs[match.OutputIndex]
+				meta := forward.RouteMeta{
+					RuleIndex:  match.RuleIndex,
+					RuleType:   match.RuleType,
+					OutputKey:  outputLogKey(cfg.Outputs, match.OutputIndex),
+					OutputType: output.Type,
+					ResolvedIP: match.ResolvedIP,
 				}
-				return service.outputs.selectOutput(index, strategy.Request{
+				if output.Type == config.OutputBlackhole {
+					return strategy.Selection{}, meta, forward.ErrBlackhole
+				}
+				return service.outputs.selectOutput(match.OutputIndex, strategy.Request{
 					Protocol: request.Protocol,
 					Host:     request.Destination.AddrString(),
-				}), nil
-			}}
+				}), meta, nil
+			}
 			for _, entry := range group.Inputs {
+				router := forward.Router{
+					SelectWithMeta: selectWithMeta,
+					Input:          &forward.InputMeta{Type: entry.Type, Group: i},
+				}
 				address := entry.Options.ListenAddress()
 				endpoint, err := entry.Options.Bind(ctx, router)
 				if err != nil {
@@ -94,12 +106,19 @@ func Listen(ctx context.Context, cfg config.Config) (*Service, error) {
 				return nil, fmt.Errorf("geodata.output_key references blackhole output %q", cfg.Outputs[geoIndex].Key)
 			}
 			outputs = append(outputs, geoIndex)
-			geoRouter := forward.Router{Select: func(request routing.Request) (strategy.Selection, error) {
-				return service.outputs.selectOutput(geoIndex, strategy.Request{
-					Protocol: request.Protocol,
-					Host:     request.Destination.AddrString(),
-				}), nil
-			}}
+			geoRouter := forward.Router{
+				Input: &forward.InputMeta{Type: "geodata", Group: -1, Internal: true},
+				SelectWithMeta: func(request routing.Request) (strategy.Selection, forward.RouteMeta, error) {
+					return service.outputs.selectOutput(geoIndex, strategy.Request{
+						Protocol: request.Protocol,
+						Host:     request.Destination.AddrString(),
+					}), forward.RouteMeta{
+						RuleIndex:  -1,
+						OutputKey:  outputLogKey(cfg.Outputs, geoIndex),
+						OutputType: cfg.Outputs[geoIndex].Type,
+					}, nil
+				},
+			}
 			store.SetDialContext(func(dialCtx context.Context, _, addr string) (net.Conn, error) {
 				dst := M.ParseSocksaddr(addr)
 				if err := service.outputs.waitTCPReady(dialCtx, geoIndex, dst.AddrString()); err != nil {
@@ -119,6 +138,13 @@ func Listen(ctx context.Context, cfg config.Config) (*Service, error) {
 		service.probeServer = srv
 	}
 	return service, nil
+}
+
+func outputLogKey(outputs []config.Output, index int) string {
+	if key := outputs[index].Key; key != "" {
+		return key
+	}
+	return fmt.Sprintf("outputs[%d]", index)
 }
 
 func (s *Service) Addrs() []net.Addr {
@@ -180,7 +206,7 @@ func (s *Service) Serve(ctx context.Context) error {
 	var firstFailure error
 	var failed sync.Once
 	for _, entry := range s.inputs {
-		slog.Info("proxy input listening", "type", entry.protocol, "address", entry.endpoint.Addr(), "input_group", entry.group)
+		slog.Info("proxy input listening", "type", entry.protocol, "address", entry.endpoint.Addr().String(), "input_group", entry.group)
 		workers.Go(func() {
 			err := entry.endpoint.Serve(ctx)
 			if ctx.Err() != nil {
@@ -198,7 +224,7 @@ func (s *Service) Serve(ctx context.Context) error {
 	if s.probeServer != nil {
 		cfg := s.probeServer.Config()
 		slog.Info("probe server listening",
-			"address", s.probeServer.Addr(),
+			"address", s.probeServer.Addr().String(),
 			"max_conns", cfg.MaxConns,
 			"max_download_bytes", cfg.MaxDownloadBytes.String(),
 			"max_download_duration", cfg.MaxDownloadDuration,

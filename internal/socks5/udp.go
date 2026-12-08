@@ -24,6 +24,7 @@ const (
 type association struct {
 	socket      *net.UDPConn
 	clientIP    netip.Addr
+	username    string
 	router      forward.Router
 	idleTimeout time.Duration
 
@@ -32,7 +33,7 @@ type association struct {
 	workers sync.WaitGroup
 }
 
-func (s *Server) handleUDP(ctx context.Context, control net.Conn) error {
+func (s *Server) handleUDP(ctx context.Context, control net.Conn, username string) error {
 	local, localOK := control.LocalAddr().(*net.TCPAddr)
 	remote, remoteOK := control.RemoteAddr().(*net.TCPAddr)
 	if !localOK || !remoteOK {
@@ -70,6 +71,7 @@ func (s *Server) handleUDP(ctx context.Context, control net.Conn) error {
 	assoc := association{
 		socket:      socket,
 		clientIP:    remote.AddrPort().Addr().Unmap(),
+		username:    username,
 		router:      s.Router,
 		idleTimeout: s.UDPIdleTimeout,
 		pending:     make(map[M.Socksaddr]chan []byte),
@@ -151,7 +153,12 @@ func (a *association) forwardPath(parent context.Context, client netip.AddrPort,
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	conn, err := a.router.OpenUDP(ctx, dst, first)
+	reqCtx := forward.WithRequestMeta(ctx, forward.RequestMeta{
+		Source:        client,
+		InputProtocol: "socks5",
+		Username:      a.username,
+	})
+	conn, err := a.router.OpenUDP(reqCtx, dst, first)
 	if err != nil {
 		// UDP ASSOCIATE has no per-datagram error response.
 		return

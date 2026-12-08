@@ -26,11 +26,11 @@ func main() {
 	}
 }
 
-func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer, runner func(context.Context, string) error) error {
+func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer, runner func(context.Context, string, bool, io.Writer) error) error {
 	fs := flag.NewFlagSet("proxy-selector", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	path := fs.String("c", "config.yaml", "YAML configuration file")
-	debug := fs.Bool("debug", false, "log individual probe results")
+	debug := fs.Bool("debug", false, "enable debug logging (overrides log.level)")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -42,17 +42,31 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer, runner
 		_, err := fmt.Fprintln(stdout, version)
 		return err
 	}
-	if *debug {
-		slog.SetLogLoggerLevel(slog.LevelDebug)
-	}
-	return runner(ctx, *path)
+	slog.SetDefault(newLogger(stderr, config.DefaultLogConfig(), *debug))
+	return runner(ctx, *path, *debug, stderr)
 }
 
-func run(ctx context.Context, path string) error {
+func newLogger(w io.Writer, cfg config.LogConfig, forceDebug bool) *slog.Logger {
+	level := cfg.Level
+	if forceDebug {
+		level = slog.LevelDebug
+	}
+	opts := &slog.HandlerOptions{Level: level}
+	var handler slog.Handler
+	if cfg.Format == config.LogFormatJSON {
+		handler = slog.NewJSONHandler(w, opts)
+	} else {
+		handler = slog.NewTextHandler(w, opts)
+	}
+	return slog.New(handler)
+}
+
+func run(ctx context.Context, path string, debug bool, stderr io.Writer) error {
 	cfg, err := config.Load(path)
 	if err != nil {
 		return err
 	}
+	slog.SetDefault(newLogger(stderr, cfg.Log, debug))
 	running, err := service.Listen(ctx, cfg)
 	if err != nil {
 		return err

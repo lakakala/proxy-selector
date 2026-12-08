@@ -64,5 +64,5 @@ func parseLegacyGroup(wire configFile, outputIndex int) (InputGroup, error) {
 	if err != nil {
 		return InputGroup{}, err
 	}
-	return InputGroup{Inputs: inputs, Routers: routing.Rules{{Match: matchAll, OutputIndex: outputIndex}}}, nil
+	return InputGroup{Inputs: inputs, Routers: routing.Rules{{Type: "all", Match: matchAll, OutputIndex: outputIndex}}}, nil
 }

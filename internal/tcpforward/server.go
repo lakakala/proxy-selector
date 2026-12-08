@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/netip"
 	"strconv"
@@ -108,15 +107,19 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 			defer conn.Close()
 			stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 			defer stop()
-			if err := s.handle(ctx, conn, target); err != nil && ctx.Err() == nil {
-				slog.Debug("TCP forward request failed", "client", conn.RemoteAddr(), "target", target, "error", err)
+			if err := s.handle(ctx, conn, target); err != nil && !forward.IsLogged(err) && ctx.Err() == nil {
+				s.Router.LogDebug("TCP forward request failed", forward.SourceFromAddr(conn.RemoteAddr()), "tcp_forward", "destination", target.String(), "error", err)
 			}
 		})
 	}
 }
 
 func (s *Server) handle(ctx context.Context, client net.Conn, target M.Socksaddr) error {
-	upstream, err := s.Router.DialTCP(ctx, target)
+	reqCtx := forward.WithRequestMeta(ctx, forward.RequestMeta{
+		Source:        forward.SourceFromAddr(client.RemoteAddr()),
+		InputProtocol: "tcp_forward",
+	})
+	upstream, err := s.Router.DialTCP(reqCtx, target)
 	if errors.Is(err, forward.ErrBlackhole) {
 		return nil
 	}
