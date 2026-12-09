@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -90,7 +91,12 @@ func TestBlackholeOnlyStarts(t *testing.T) {
 
 func parseConfig(t *testing.T, body string) config.Config {
 	t.Helper()
-	cfg, err := config.Parse(fmt.Appendf(nil, "data: %q\n%s", t.TempDir(), body))
+	dir, err := os.MkdirTemp("", "ps-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	cfg, err := config.Parse(fmt.Appendf(nil, "data: %q\n%s", dir, body))
 	if err != nil {
 		t.Fatal(err)
 	}

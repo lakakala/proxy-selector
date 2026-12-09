@@ -36,6 +36,14 @@ contents:
       owner: root
       group: root
 
+  - src: "${CTL_BINARY_PATH}"
+    dst: /usr/bin/proxy-selector-ctl
+    expand: true
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+
   - src: packaging/proxy-selector.service
     dst: /usr/lib/systemd/system/proxy-selector.service
     file_info:

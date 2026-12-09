@@ -31,6 +31,7 @@ type Router struct {
 	Select         func(routing.Request) (strategy.Selection, error)
 	SelectWithMeta func(routing.Request) (strategy.Selection, RouteMeta, error)
 	Input          *InputMeta
+	Tracker        *ConnTracker
 }
 
 // ErrBlackhole tells an input to discard the request at its protocol boundary.
@@ -72,8 +73,12 @@ func (r Router) DialTCP(ctx context.Context, dst M.Socksaddr) (net.Conn, error) 
 		return nil, MarkLogged(err)
 	}
 	r.logConnected(ctx, baseAttrs, trace.Nodes, trace.Attempts, time.Since(dialStart))
-	if !r.isInternal() && slog.Default().Enabled(ctx, slog.LevelDebug) {
-		return wrapTrackedConn(conn, appendNodeAttrs(baseAttrs, trace.Nodes)), nil
+	if !r.isInternal() && (r.Tracker != nil || slog.Default().Enabled(ctx, slog.LevelDebug)) {
+		wrapped := wrapTrackedConn(conn, appendNodeAttrs(baseAttrs, trace.Nodes))
+		if r.Tracker != nil {
+			wrapped.attachTracker(r.Tracker, r.buildConnectionMeta(strategy.TCP, dst, reqMeta, routeMeta, trace.Nodes))
+		}
+		return wrapped, nil
 	}
 	return conn, nil
 }
@@ -112,8 +117,12 @@ func (r Router) OpenUDP(ctx context.Context, dst M.Socksaddr, payload []byte) (n
 		return nil, MarkLogged(err)
 	}
 	r.logConnected(ctx, baseAttrs, trace.Nodes, trace.Attempts, time.Since(dialStart))
-	if !r.isInternal() && slog.Default().Enabled(ctx, slog.LevelDebug) {
-		return wrapTrackedPacketConn(conn, len(payload), appendNodeAttrs(baseAttrs, trace.Nodes)), nil
+	if !r.isInternal() && (r.Tracker != nil || slog.Default().Enabled(ctx, slog.LevelDebug)) {
+		wrapped := wrapTrackedPacketConn(conn, len(payload), appendNodeAttrs(baseAttrs, trace.Nodes))
+		if r.Tracker != nil {
+			wrapped.attachTracker(r.Tracker, r.buildConnectionMeta(strategy.UDP, dst, reqMeta, routeMeta, trace.Nodes))
+		}
+		return wrapped, nil
 	}
 	return conn, nil
 }

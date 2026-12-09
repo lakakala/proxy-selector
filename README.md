@@ -247,6 +247,61 @@ log:
   format: text  # text | json（默认 text）
 ```
 
+## 外部控制（`proxy-selector-ctl`）
+
+`proxy-selector` 内置本地 Unix Domain Socket 控制面（HTTP+JSON，**不开放网络端口**），搭配轻量命令行工具 `proxy-selector-ctl` 可在不停机情况下查看运行状态、节点探测结果、实时活跃连接，并手动触发探测、刷新订阅/Geo 数据及强制断开连接。
+
+### 控制 Socket 配置
+
+存在 `data` 目录时，服务端默认在 `<data>/control.sock` 自动开启控制 Socket（权限 `0660`，属主与属组及 `root` 可访问；安装包部署默认为 `/var/lib/proxy-selector/control.sock`）。可通过顶层 `control` 块自定义路径或显式关闭：
+
+```yaml
+control:
+  enabled: true                             # 默认在配置 data 时为 true；设为 false 关闭
+  socket: /var/lib/proxy-selector/control.sock  # 默认 <data>/control.sock；相对路径按配置文件目录解析
+```
+
+`proxy-selector-ctl` 按以下优先级自动发现控制 Socket：
+1. `-s` / `--socket <path>`
+2. `-c` / `--config <config.yaml>`
+3. 环境变量 `PROXY_SELECTOR_SOCKET`
+4. 自动检测 `/var/lib/proxy-selector/control.sock`、随后 `./data/control.sock`
+
+### 常用命令
+
+所有命令均支持 `--json` 输出原生 JSON 便于脚本处理：
+
+```sh
+# 查看服务总览（版本、PID、运行时长、监听入口、出口汇总、Geo 数据与活跃连接数）
+proxy-selector-ctl status
+
+# 查看全部出口状态、健康统计、最优节点与探测轮次
+proxy-selector-ctl outputs
+
+# 查看节点详细探测指标（延迟、抖动、带宽与失败计数）；加 --history 查看最近 10 次探测历史
+proxy-selector-ctl nodes
+proxy-selector-ctl nodes main --history
+
+# 手动触发健康/测速探测（加 --wait 阻塞等待探测完成并展示最新汇总）
+proxy-selector-ctl probe
+proxy-selector-ctl probe main --wait
+
+# 手动立即刷新订阅或 Geo 数据（不等待定时周期）
+proxy-selector-ctl refresh subscriptions
+proxy-selector-ctl refresh subscriptions main
+proxy-selector-ctl refresh geodata
+proxy-selector-ctl refresh geodata geosite
+
+# 查看当前活跃的 TCP/UDP 连接及实时流量，支持多维筛选
+proxy-selector-ctl conns
+proxy-selector-ctl conns list --protocol tcp --output main --source-ip 192.168.1.10
+
+# 强制断开指定连接 ID、满足筛选条件的连接或全部连接
+proxy-selector-ctl conns close 12 15
+proxy-selector-ctl conns close --output main
+proxy-selector-ctl conns close --all
+```
+
 ## 验证
 
 ```sh
@@ -278,7 +333,7 @@ tar -xzf proxy-selector_<version>_<distro>_amd64.tar.gz
 ```
 
 `proxy-selector` 安装包包含：
-- 可执行文件：`/usr/bin/proxy-selector`（支持 `proxy-selector -version` 查看版本）
+- 可执行文件：`/usr/bin/proxy-selector` 与 `/usr/bin/proxy-selector-ctl`（均支持 `-version` 查看版本）
 - 配置文件：`/etc/proxy-selector/config.yaml`（升级时保留已有修改；完整示例位于 `/usr/share/doc/proxy-selector/examples/`，含 `probe_server.yaml`）
 - 数据目录：`/var/lib/proxy-selector`
 - systemd 服务：`/usr/lib/systemd/system/proxy-selector.service`（以 `proxy-selector` 系统用户运行，并预置 `CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE` 权限以支持 Linux TPROXY）

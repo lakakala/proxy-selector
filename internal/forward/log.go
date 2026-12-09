@@ -282,14 +282,30 @@ type trackedConn struct {
 	upload   atomic.Int64
 	download atomic.Int64
 	closed   sync.Once
+	tracker  *ConnTracker
+	connID   uint64
 }
 
-func wrapTrackedConn(conn net.Conn, attrs []any) net.Conn {
+func wrapTrackedConn(conn net.Conn, attrs []any) *trackedConn {
 	return &trackedConn{
 		Conn:  conn,
 		start: time.Now(),
 		attrs: attrs,
 	}
+}
+
+func (c *trackedConn) attachTracker(tracker *ConnTracker, meta connectionMeta) {
+	id := tracker.allocateID()
+	c.tracker = tracker
+	c.connID = id
+	tracker.insert(activeConn{
+		id:       id,
+		meta:     meta,
+		started:  c.start,
+		upload:   &c.upload,
+		download: &c.download,
+		closeFn:  func() { _ = c.Close() },
+	})
 }
 
 func (c *trackedConn) Read(p []byte) (int, error) {
@@ -311,6 +327,9 @@ func (c *trackedConn) Write(p []byte) (int, error) {
 func (c *trackedConn) Close() error {
 	err := c.Conn.Close()
 	c.closed.Do(func() {
+		if c.tracker != nil {
+			c.tracker.unregister(c.connID)
+		}
 		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 			fields := append(slices.Clone(c.attrs),
 				"duration", time.Since(c.start),
@@ -333,9 +352,11 @@ type trackedPacketConn struct {
 	upload   atomic.Int64
 	download atomic.Int64
 	closed   sync.Once
+	tracker  *ConnTracker
+	connID   uint64
 }
 
-func wrapTrackedPacketConn(conn net.PacketConn, initialUpload int, attrs []any) net.PacketConn {
+func wrapTrackedPacketConn(conn net.PacketConn, initialUpload int, attrs []any) *trackedPacketConn {
 	wrapped := &trackedPacketConn{
 		PacketConn: conn,
 		start:      time.Now(),
@@ -345,6 +366,20 @@ func wrapTrackedPacketConn(conn net.PacketConn, initialUpload int, attrs []any) 
 		wrapped.upload.Store(int64(initialUpload))
 	}
 	return wrapped
+}
+
+func (c *trackedPacketConn) attachTracker(tracker *ConnTracker, meta connectionMeta) {
+	id := tracker.allocateID()
+	c.tracker = tracker
+	c.connID = id
+	tracker.insert(activeConn{
+		id:       id,
+		meta:     meta,
+		started:  c.start,
+		upload:   &c.upload,
+		download: &c.download,
+		closeFn:  func() { _ = c.Close() },
+	})
 }
 
 func (c *trackedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -366,6 +401,9 @@ func (c *trackedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 func (c *trackedPacketConn) Close() error {
 	err := c.PacketConn.Close()
 	c.closed.Do(func() {
+		if c.tracker != nil {
+			c.tracker.unregister(c.connID)
+		}
 		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 			fields := append(slices.Clone(c.attrs),
 				"duration", time.Since(c.start),

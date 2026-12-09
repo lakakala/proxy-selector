@@ -20,12 +20,22 @@ type outputPool struct {
 	sources   []config.Output
 	indices   []int
 	snapshots [][]outbound.Node
+	updatedAt []time.Time
+	lastError []string
+	onError   func(int, error)
 }
 
 // Static node errors are configuration errors. Subscription errors affect
 // only that source, as long as a reachable output can handle requests.
 func loadOutputs(ctx context.Context, dataDir string, sources []config.Output, indices []int) (*outputPool, error) {
-	pool := &outputPool{dataDir: dataDir, sources: sources, indices: indices, snapshots: make([][]outbound.Node, len(sources))}
+	pool := &outputPool{
+		dataDir:   dataDir,
+		sources:   sources,
+		indices:   indices,
+		snapshots: make([][]outbound.Node, len(sources)),
+		updatedAt: make([]time.Time, len(sources)),
+		lastError: make([]string, len(sources)),
+	}
 	var hasBlackhole bool
 	for _, i := range indices {
 		source := sources[i]
@@ -54,14 +64,16 @@ func loadOutputs(ctx context.Context, dataDir string, sources []config.Output, i
 			continue
 		}
 		fetches.Go(func() {
-			nodes, err := pool.loadSubscription(ctx, i, true)
+			nodes, _, err := pool.loadSubscription(ctx, i, true)
 			if err != nil {
 				if ctx.Err() == nil {
+					pool.lastError[i] = err.Error()
 					slog.Warn("initial subscription load failed", "output", i, "output_key", source.Key, "error", err)
 				}
 				return
 			}
 			pool.snapshots[i] = nodes
+			pool.updatedAt[i] = time.Now()
 		})
 	}
 	fetches.Wait()
@@ -96,8 +108,10 @@ func (pool *outputPool) merged(indices []int) []outbound.Node {
 }
 
 type outputUpdate struct {
-	index int
-	nodes []outbound.Node
+	index     int
+	nodes     []outbound.Node
+	updatedAt time.Time
+	err       error
 }
 
 func (pool *outputPool) refresh(ctx context.Context, publish func(outputUpdate)) {
@@ -136,42 +150,45 @@ func (pool *outputPool) refreshSubscription(ctx context.Context, index int, upda
 			return
 		case <-ticker.C:
 		}
-		nodes, err := pool.loadSubscription(ctx, index, false)
+		nodes, _, err := pool.loadSubscription(ctx, index, false)
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
 			slog.Warn("subscription refresh failed, retaining this output's previous nodes", "output", index, "output_key", source.Key, "error", err)
+			if pool.onError != nil {
+				pool.onError(index, err)
+			}
 			continue
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case updates <- outputUpdate{index: index, nodes: nodes}:
+		case updates <- outputUpdate{index: index, nodes: nodes, updatedAt: time.Now()}:
 		}
 	}
 }
 
-func (pool *outputPool) loadSubscription(ctx context.Context, index int, allowCache bool) ([]outbound.Node, error) {
+func (pool *outputPool) loadSubscription(ctx context.Context, index int, allowCache bool) ([]outbound.Node, int, error) {
 	source := pool.sources[index]
 	link := source.Subscription.URL
 	path := filepath.Join(pool.dataDir, "subscriptions", cache.Key(link)+".txt")
 	nodes, skipped, err := updateSubscription(ctx, link, path)
 	if err != nil {
 		if !allowCache || ctx.Err() != nil {
-			return nil, err
+			return nil, skipped, err
 		}
 		body, _, cacheErr := cache.Read(path, subscription.MaxBodySize)
 		if cacheErr == nil {
 			nodes, skipped, cacheErr = subscriptionNodes(ctx, body)
 		}
 		if cacheErr != nil {
-			return nil, errors.Join(err, fmt.Errorf("load cached subscription: %w", cacheErr))
+			return nil, skipped, errors.Join(err, fmt.Errorf("load cached subscription: %w", cacheErr))
 		}
 		slog.Warn("using cached subscription", "output", index, "output_key", source.Key, "error", err)
 	}
 	slog.Info("subscription loaded", "output", index, "output_key", source.Key, "nodes", len(nodes), "skipped", skipped)
-	return nodes, nil
+	return nodes, skipped, nil
 }
 
 func updateSubscription(ctx context.Context, link, path string) ([]outbound.Node, int, error) {

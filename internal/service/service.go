@@ -8,10 +8,12 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
 
 	"proxy-selector/internal/config"
+	"proxy-selector/internal/control"
 	"proxy-selector/internal/forward"
 	"proxy-selector/internal/geodata"
 	"proxy-selector/internal/input"
@@ -19,6 +21,12 @@ import (
 	"proxy-selector/internal/speedtest"
 	"proxy-selector/internal/strategy"
 )
+
+type Options struct {
+	Version           string
+	ConfigPath        string
+	EffectiveLogLevel *slog.Level
+}
 
 type boundInput struct {
 	group    int
@@ -31,14 +39,46 @@ type Service struct {
 	inputs      []boundInput
 	geodata     *geodata.Store
 	probeServer *speedtest.Server
+	tracker     *forward.ConnTracker
+	control     *control.Server
+
+	version    string
+	configPath string
+	logLevel   slog.Level
+	logFormat  string
+	startedAt  time.Time
 }
 
 // Listen binds all configured inputs and optional built-in probe_server before any of them starts serving.
 func Listen(ctx context.Context, cfg config.Config) (*Service, error) {
+	return ListenWithOptions(ctx, cfg, Options{})
+}
+
+// ListenWithOptions binds all configured inputs, optional probe_server, and optional local control server.
+func ListenWithOptions(ctx context.Context, cfg config.Config, opts Options) (*Service, error) {
 	if len(cfg.InputGroups) == 0 && cfg.ProbeServer == nil {
 		return nil, errors.New("no proxy inputs or probe_server configured")
 	}
-	service := &Service{}
+	logLevel := cfg.Log.Level
+	if opts.EffectiveLogLevel != nil {
+		logLevel = *opts.EffectiveLogLevel
+	}
+	logFormat := cfg.Log.Format
+	if logFormat == "" {
+		logFormat = config.LogFormatText
+	}
+	version := opts.Version
+	if version == "" {
+		version = "dev"
+	}
+	service := &Service{
+		tracker:    forward.NewConnTracker(),
+		version:    version,
+		configPath: opts.ConfigPath,
+		logLevel:   logLevel,
+		logFormat:  logFormat,
+		startedAt:  time.Now(),
+	}
 	if len(cfg.InputGroups) > 0 {
 		if strings.TrimSpace(cfg.DataDir) == "" {
 			return nil, errors.New("data must specify a non-empty directory path")
@@ -81,6 +121,7 @@ func Listen(ctx context.Context, cfg config.Config) (*Service, error) {
 				router := forward.Router{
 					SelectWithMeta: selectWithMeta,
 					Input:          &forward.InputMeta{Type: entry.Type, Group: i},
+					Tracker:        service.tracker,
 				}
 				address := entry.Options.ListenAddress()
 				endpoint, err := entry.Options.Bind(ctx, router)
@@ -137,6 +178,14 @@ func Listen(ctx context.Context, cfg config.Config) (*Service, error) {
 		}
 		service.probeServer = srv
 	}
+	if cfg.Control.Enabled && cfg.Control.Socket != "" {
+		ctrlSrv, err := control.Listen(ctx, cfg.Control.Socket, service)
+		if err != nil {
+			service.Close()
+			return nil, fmt.Errorf("control: %w", err)
+		}
+		service.control = ctrlSrv
+	}
 	return service, nil
 }
 
@@ -162,12 +211,22 @@ func (s *Service) ProbeServerAddr() net.Addr {
 	return s.probeServer.Addr()
 }
 
+func (s *Service) ControlSocket() string {
+	if s.control == nil {
+		return ""
+	}
+	return s.control.SocketPath()
+}
+
 func (s *Service) Close() {
 	for _, entry := range s.inputs {
 		_ = entry.endpoint.Close()
 	}
 	if s.probeServer != nil {
 		_ = s.probeServer.Close()
+	}
+	if s.control != nil {
+		_ = s.control.Close()
 	}
 }
 
@@ -243,6 +302,22 @@ func (s *Service) Serve(ctx context.Context) error {
 			}
 			failed.Do(func() {
 				firstFailure = fmt.Errorf("probe_server on %s: %w", s.probeServer.Addr(), err)
+				cancel()
+			})
+		})
+	}
+	if s.control != nil {
+		slog.Info("control server listening", "socket", s.control.SocketPath())
+		workers.Go(func() {
+			err := s.control.Serve(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			if err == nil {
+				err = errors.New("control server stopped unexpectedly")
+			}
+			failed.Do(func() {
+				firstFailure = fmt.Errorf("control server on %s: %w", s.control.SocketPath(), err)
 				cancel()
 			})
 		})

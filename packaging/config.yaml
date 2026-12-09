@@ -9,6 +9,11 @@ data: /var/lib/proxy-selector
 #   level: info   # debug | info | warn | error
 #   format: text  # text | json
 
+# 可选本地控制面配置（仅支持本地 Unix Domain Socket，默认在 <data>/control.sock 启用，权限 0660）
+# control:
+#   enabled: true
+#   socket: /var/lib/proxy-selector/control.sock
+
 # 内置测速服务端示例（按需取消注释；也可省略下方 outputs 与 input_groups 仅运行测速服务端）：
 # probe_server:
 #   listen: "0.0.0.0:9090"

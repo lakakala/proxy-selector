@@ -103,6 +103,8 @@ mkdir -p "$extract_dir"
 tar -xzf "$tarball" -C "$extract_dir"
 verify_elf "${extract_dir}/proxy-selector"
 test "$("${extract_dir}/proxy-selector" -version)" = "$VERSION"
+verify_elf "${extract_dir}/proxy-selector-ctl"
+test "$("${extract_dir}/proxy-selector-ctl" -version)" = "$VERSION"
 test -f "${extract_dir}/examples/speedtest.yaml"
 test -f "${extract_dir}/examples/probe_server.yaml"
 test -f "${extract_dir}/examples/mixed_vmess.yaml"
@@ -111,8 +113,11 @@ test -f "${extract_dir}/examples/tcp_forward.yaml"
 verify_installed_proxy_selector() {
     verify_elf /usr/bin/proxy-selector
     test "$(/usr/bin/proxy-selector -version)" = "$VERSION"
+    verify_elf /usr/bin/proxy-selector-ctl
+    test "$(/usr/bin/proxy-selector-ctl -version)" = "$VERSION"
     id proxy-selector
     test "$(stat -c '%U:%G %a' /usr/bin/proxy-selector)" = "root:root 755"
+    test "$(stat -c '%U:%G %a' /usr/bin/proxy-selector-ctl)" = "root:root 755"
     test "$(stat -c '%U:%G %a' /usr/lib/systemd/system/proxy-selector.service)" = "root:root 644"
     test "$(stat -c '%U:%G %a' /etc/proxy-selector)" = "root:proxy-selector 750"
     test "$(stat -c '%U:%G %a' /etc/proxy-selector/config.yaml)" = "root:proxy-selector 640"

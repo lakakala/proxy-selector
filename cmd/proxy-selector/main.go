@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"proxy-selector/internal/config"
@@ -67,7 +68,19 @@ func run(ctx context.Context, path string, debug bool, stderr io.Writer) error {
 		return err
 	}
 	slog.SetDefault(newLogger(stderr, cfg.Log, debug))
-	running, err := service.Listen(ctx, cfg)
+	effectiveLevel := cfg.Log.Level
+	if debug {
+		effectiveLevel = slog.LevelDebug
+	}
+	configPath := path
+	if abs, err := filepath.Abs(path); err == nil {
+		configPath = abs
+	}
+	running, err := service.ListenWithOptions(ctx, cfg, service.Options{
+		Version:           version,
+		ConfigPath:        configPath,
+		EffectiveLogLevel: &effectiveLevel,
+	})
 	if err != nil {
 		return err
 	}

@@ -21,6 +21,7 @@ import (
 type Config struct {
 	DataDir         string
 	Log             LogConfig
+	Control         ControlConfig
 	InputGroups     []InputGroup
 	Outputs         []Output
 	Geodata         geodata.Config
@@ -32,6 +33,7 @@ type Config struct {
 type configFile struct {
 	Data         yaml.Node           `yaml:"data"`
 	Log          *logFile            `yaml:"log"`
+	Control      *controlFile        `yaml:"control"`
 	SOCKS5       *legacySOCKS5       `yaml:"socks5"`
 	Inputs       []*inputFile        `yaml:"inputs"`
 	Subscription subscription.Config `yaml:"subscription"`
@@ -57,12 +59,19 @@ func Load(path string) (Config, error) {
 			return Config{}, fmt.Errorf("resolve data directory: %w", err)
 		}
 	}
+	if config.Control.Socket != "" && !filepath.IsAbs(config.Control.Socket) {
+		config.Control.Socket, err = filepath.Abs(filepath.Join(filepath.Dir(path), config.Control.Socket))
+		if err != nil {
+			return Config{}, fmt.Errorf("resolve control socket: %w", err)
+		}
+	}
 	return config, nil
 }
 
 func Parse(body []byte) (Config, error) {
 	var header struct {
 		Log          yaml.Node `yaml:"log"`
+		Control      yaml.Node `yaml:"control"`
 		SOCKS5       yaml.Node `yaml:"socks5"`
 		Inputs       yaml.Node `yaml:"inputs"`
 		Subscription yaml.Node `yaml:"subscription"`
@@ -76,6 +85,9 @@ func Parse(body []byte) (Config, error) {
 	}
 	if header.Log.Kind != 0 && header.Log.Kind != yaml.MappingNode && header.Log.ShortTag() != "!!null" {
 		return Config{}, errors.New("log must be a mapping")
+	}
+	if header.Control.Kind != 0 && header.Control.Kind != yaml.MappingNode && header.Control.ShortTag() != "!!null" {
+		return Config{}, errors.New("control must be a mapping")
 	}
 	if header.Selection.Kind != 0 {
 		return Config{}, errors.New("top-level selection has moved to outputs[].selection")
@@ -138,6 +150,10 @@ func Parse(body []byte) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	controlCfg, err := wire.Control.parse(cleanDataDir)
+	if err != nil {
+		return Config{}, err
+	}
 	var probeServer *speedtest.ServerConfig
 	if wire.ProbeServer != nil {
 		if err := wire.ProbeServer.config.Validate(); err != nil {
@@ -154,7 +170,7 @@ func Parse(body []byte) (Config, error) {
 		if _, err := wire.Geodata.resolveOutput(nil, nil); err != nil {
 			return Config{}, err
 		}
-		return Config{DataDir: cleanDataDir, Log: logCfg, Geodata: geo, ProbeServer: probeServer}, nil
+		return Config{DataDir: cleanDataDir, Log: logCfg, Control: controlCfg, Geodata: geo, ProbeServer: probeServer}, nil
 	}
 	outputs, err := parseOutputs(wire.Outputs, wire.Subscription)
 	if err != nil {
@@ -171,7 +187,7 @@ func Parse(body []byte) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	cfg := Config{DataDir: cleanDataDir, Log: logCfg, Outputs: outputs, Geodata: geo, GeoOutputIndex: geoOutput, ProbeServer: probeServer}
+	cfg := Config{DataDir: cleanDataDir, Log: logCfg, Control: controlCfg, Outputs: outputs, Geodata: geo, GeoOutputIndex: geoOutput, ProbeServer: probeServer}
 	if grouped {
 		cfg.InputGroups, err = parseInputGroups(wire.InputGroups, outputIndex, &cfg.GeoRequirements)
 		if err != nil {

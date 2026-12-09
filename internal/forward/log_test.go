@@ -316,5 +316,97 @@ func (c *countingPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	n := copy(p, c.readPayload)
 	return n, &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 53}, nil
 }
-func (c *countingPacketConn) Close() error                       { return nil }
-func (c *countingPacketConn) SetWriteDeadline(time.Time) error   { return nil }
+func (c *countingPacketConn) Close() error                     { return nil }
+func (c *countingPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestConnTrackerTracksFiltersAndForceClosesRelay(t *testing.T) {
+	tracker := NewConnTracker()
+
+	clientSide, serverClient := tcpLoopbackPair(t)
+	defer clientSide.Close()
+	defer serverClient.Close()
+	upstreamSide, originSide := tcpLoopbackPair(t)
+	defer upstreamSide.Close()
+	defer originSide.Close()
+
+	router := Router{
+		Input:   &InputMeta{Type: "socks5", Group: 0},
+		Tracker: tracker,
+		SelectWithMeta: func(routing.Request) (strategy.Selection, RouteMeta, error) {
+			return strategy.Selection{
+					Candidates: []strategy.Candidate{{
+						Node: outbound.Node{
+							Config: subscription.Node{Name: "HK-01"},
+							Dialer: successTCPDialer{conn: upstreamSide},
+						},
+					}},
+				}, RouteMeta{
+					RuleIndex: 0,
+					RuleType:  "domain_suffix",
+					OutputKey: "main",
+				}, nil
+		},
+	}
+
+	ctx := WithRequestMeta(t.Context(), RequestMeta{
+		Source:        netip.MustParseAddrPort("192.0.2.88:55555"),
+		InputProtocol: "socks5",
+	})
+	conn, err := router.DialTCP(ctx, M.ParseSocksaddrHostPort("stream.example.com", 443))
+	if err != nil {
+		t.Fatalf("DialTCP error = %v", err)
+	}
+
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		RelayTCP(t.Context(), serverClient, conn, serverClient)
+	}()
+
+	// Push bytes through relay so upload/download counters are non-zero.
+	if _, err := clientSide.Write([]byte("ping-123")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 8)
+	if _, err := originSide.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := originSide.Write([]byte("pong-4567")); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 9)
+	if _, err := clientSide.Read(reply); err != nil {
+		t.Fatal(err)
+	}
+
+	if tracker.Count() != 1 {
+		t.Fatalf("Count = %d, want 1", tracker.Count())
+	}
+	listed := tracker.List(ConnectionFilter{Protocol: "tcp", OutputKey: "main", Domain: "STREAM.example.com"})
+	if len(listed) != 1 {
+		t.Fatalf("List filtered = %d, want 1", len(listed))
+	}
+	info := listed[0]
+	if info.SourceIP != "192.0.2.88" || info.Node != "HK-01" || info.UploadBytes != 8 || info.DownloadBytes != 9 {
+		t.Fatalf("unexpected ConnectionInfo: %+v", info)
+	}
+	if empty := tracker.List(ConnectionFilter{OutputKey: "other"}); len(empty) != 0 {
+		t.Fatalf("expected 0 connections for non-matching filter, got %d", len(empty))
+	}
+
+	// Force-close by ID should terminate RelayTCP promptly without deadlock.
+	if !tracker.Close(info.ID) {
+		t.Fatalf("Close(%d) returned false", info.ID)
+	}
+	if tracker.Close(info.ID) {
+		t.Fatalf("second Close(%d) returned true", info.ID)
+	}
+	select {
+	case <-relayDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RelayTCP did not exit after ConnTracker.Close")
+	}
+	if tracker.Count() != 0 {
+		t.Fatalf("Count after close = %d, want 0", tracker.Count())
+	}
+}

@@ -22,6 +22,7 @@ const (
 	probeReasonLazy     probeReason = "lazy"
 	probeReasonUpstream probeReason = "upstream"
 	probeReasonFailed   probeReason = "failed_threshold"
+	probeReasonManual   probeReason = "manual"
 )
 
 type ProbeMetrics struct {
@@ -89,6 +90,7 @@ type probePool struct {
 	rounds          uint64
 	lastRoundEnd    time.Time
 	lastForcedProbe time.Time
+	roundDone       chan struct{}
 	observer        func()
 }
 
@@ -102,6 +104,7 @@ func newProbePool(options ProbeOptions) (*probePool, error) {
 		compiled:       compiled,
 		changed:        make(chan struct{}, 1),
 		forcedCooldown: max(options.Timeout, 5*time.Second),
+		roundDone:      make(chan struct{}),
 	}, nil
 }
 
@@ -195,7 +198,7 @@ func (p *probePool) touch(now time.Time) {
 
 func (p *probePool) queueProbeLocked(reason probeReason) {
 	p.queued = true
-	if p.queuedReason == "" || reason == probeReasonFailed || reason == probeReasonUpdate {
+	if p.queuedReason == "" || reason == probeReasonManual || reason == probeReasonFailed || reason == probeReasonUpdate {
 		p.queuedReason = reason
 	}
 	select {
@@ -277,6 +280,10 @@ func (p *probePool) Run(ctx context.Context, onHealthChange ...func()) {
 		p.rounds++
 		p.lastRoundEnd = time.Now()
 		p.probing = false
+		if p.roundDone != nil {
+			close(p.roundDone)
+			p.roundDone = make(chan struct{})
+		}
 		observer := p.observer
 		p.mu.Unlock()
 

@@ -36,11 +36,14 @@ export VERSION MAINTAINER HOMEPAGE
 
 for arch in $ARCHES; do
     binary_path="${BUILD_DIR}/proxy-selector-${arch}"
-    echo "==> Building proxy-selector linux/${arch} (version ${VERSION}${DISTRO:+, distro ${DISTRO}})"
-    CGO_ENABLED=0 ./build.sh --os linux --arch "$arch" -v "$VERSION" -o "$binary_path"
+    ctl_binary_path="${BUILD_DIR}/proxy-selector-ctl-${arch}"
+    echo "==> Building proxy-selector & proxy-selector-ctl linux/${arch} (version ${VERSION}${DISTRO:+, distro ${DISTRO}})"
+    CGO_ENABLED=0 ./build.sh --target server --os linux --arch "$arch" -v "$VERSION" -o "$binary_path"
+    CGO_ENABLED=0 ./build.sh --target ctl --os linux --arch "$arch" -v "$VERSION" -o "$ctl_binary_path"
 
     export ARCH="$arch"
     export BINARY_PATH="$binary_path"
+    export CTL_BINARY_PATH="$ctl_binary_path"
 
     for packager in $PACKAGERS; do
         case "$packager" in
@@ -73,6 +76,8 @@ for arch in $ARCHES; do
         mkdir -p "${stage_dir}/examples"
         cp "$binary_path" "${stage_dir}/proxy-selector"
         chmod 0755 "${stage_dir}/proxy-selector"
+        cp "$ctl_binary_path" "${stage_dir}/proxy-selector-ctl"
+        chmod 0755 "${stage_dir}/proxy-selector-ctl"
         cp README.md "${stage_dir}/README.md"
         cp examples/*.yaml "${stage_dir}/examples/"
 
