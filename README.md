@@ -353,6 +353,92 @@ sudo journalctl -u proxy-selector -f
 DISTRO=ubuntu24.04 ARCHES=amd64 PACKAGERS=deb ./packaging/package.sh v0.1.0
 ```
 
+## 容器部署（Docker / OCI，`amd64` & `arm64`）
+
+推送 `v*` 标签后，[release.yml](.github/workflows/release.yml) 会同步在原生 `amd64` 与 `arm64` runner 上构建、实机验证并发布多架构容器镜像至 GitHub Container Registry（`ghcr.io/lakakala/proxy-selector`），同时支持 `linux/amd64`（x86_64）与 `linux/arm64`（aarch64）：
+
+- **基础环境**：基于 Alpine Linux，内置 `ca-certificates`、`tzdata`、`/usr/bin/proxy-selector`、`/usr/bin/proxy-selector-ctl`、容器默认配置 `/etc/proxy-selector/config.yaml` 及完整配置示例 `/usr/share/doc/proxy-selector/examples/`。
+- **默认用户与目录**：默认以非 root 用户 `proxy-selector`（固定 UID/GID `10001:10001`）运行，数据目录与控制 Socket 位于 `/var/lib/proxy-selector`。
+
+### 快速运行
+
+```sh
+# 拉取并运行（Docker 会自动匹配当前主机的 amd64 或 arm64 架构）
+docker run -d --name proxy-selector \
+  --restart unless-stopped \
+  -p 127.0.0.1:1080:1080/tcp \
+  -p 127.0.0.1:1080:1080/udp \
+  -p 127.0.0.1:8080:8080/tcp \
+  -v "$(pwd)/config.yaml:/etc/proxy-selector/config.yaml:ro" \
+  -v proxy-selector-data:/var/lib/proxy-selector \
+  ghcr.io/lakakala/proxy-selector:latest
+```
+
+- **数据目录挂载权限**：使用 Docker 命名卷（如上例 `proxy-selector-data`）会自动继承镜像内 `10001:10001` 属主权限；若改为宿主机目录 Bind Mount（如 `-v "$(pwd)/data:/var/lib/proxy-selector"`），请提前执行 `mkdir -p data && chown -R 10001:10001 data`（或通过 `--user "$(id -u):$(id -g)"` 对齐权限）。自定义配置文件需对 `10001:10001` 可读（例如权限 `0644`），且监听地址建议设为 `0.0.0.0:<port>` 以便端口映射访问。
+- **容器内控制面**：可直接通过 `docker exec` 调用内置的 `proxy-selector-ctl`：
+
+```sh
+docker exec proxy-selector proxy-selector-ctl status
+docker exec proxy-selector proxy-selector-ctl nodes
+docker exec proxy-selector proxy-selector-ctl probe --wait
+```
+
+- **Docker Compose**：完整示例见 [packaging/docker/compose.yaml](packaging/docker/compose.yaml)：
+
+```sh
+docker compose -f packaging/docker/compose.yaml up -d
+```
+
+- **纯测速服务端模式（`probe_server`）**：
+
+```sh
+docker run -d --name proxy-selector-probe \
+  --restart unless-stopped \
+  -p 9090:9090/tcp \
+  -v "$(pwd)/probe_server.yaml:/etc/proxy-selector/config.yaml:ro" \
+  ghcr.io/lakakala/proxy-selector:latest
+```
+
+- **Linux TPROXY 模式**：Linux 不会自动将 `--cap-add` 赋予非 root 进程的有效能力集，启用 TPROXY 时需以 root 身份并配合宿主机网络与能力集运行：
+
+```sh
+docker run -d --name proxy-selector \
+  --restart unless-stopped \
+  --network host \
+  --user 0:0 \
+  --cap-add NET_ADMIN \
+  --cap-add NET_RAW \
+  -v "$(pwd)/config.yaml:/etc/proxy-selector/config.yaml:ro" \
+  -v proxy-selector-data:/var/lib/proxy-selector \
+  ghcr.io/lakakala/proxy-selector:latest
+```
+
+### 本地多架构容器打包与验证
+
+项目根目录的 [Dockerfile](Dockerfile) 采用多阶段构建：在 `$BUILDPLATFORM` 原生交叉编译双架构静态二进制并准备无架构依赖的证书、时区与用户目录，最终运行阶段无需执行 `RUN`，因此在任意 `amd64` 或 `arm64` 宿主机上**无需 QEMU 模拟**即可直接打包双架构镜像。可使用 [packaging/docker/build.sh](packaging/docker/build.sh) 与 [packaging/docker/verify.sh](packaging/docker/verify.sh) 进行本地构建、离线归档导出和冒烟验证：
+
+```sh
+# 1. 构建当前宿主机架构镜像并加载到本地 Docker，随后执行冒烟验证
+./packaging/docker/build.sh --load -i proxy-selector -t dev -v 0.6.0
+./packaging/docker/verify.sh proxy-selector:dev 0.6.0 "$(uname -m)"
+
+# 2. 构建并导出同时包含 linux/amd64 与 linux/arm64 的多架构 OCI 归档包（离线分发）
+./packaging/docker/build.sh \
+  --platform linux/amd64,linux/arm64 \
+  --oci-tar dist/proxy-selector-0.6.0-oci.tar \
+  -v 0.6.0
+
+# 3. 构建并推送双架构 Manifest List 到镜像仓库（需先 docker login）
+./packaging/docker/build.sh \
+  -i ghcr.io/lakakala/proxy-selector \
+  -t 0.6.0 -t latest \
+  -v 0.6.0 \
+  --push
+```
+
+> 本地执行多架构 `--push` 或 `--oci-tar` 时，若默认 `docker` Buildx 驱动不支持多平台导出，可先创建 `docker-container` builder：
+> `docker buildx create --name multiarch --driver docker-container --use && docker buildx inspect --bootstrap`
+
 ## 发布
 
 ```sh
@@ -360,4 +446,6 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-包含 `-` 的标签（如 `v0.1.0-rc.1`）会自动标记为 GitHub Prerelease。
+推送 `v*` 标签后会自动同时发布：
+- GitHub Release：多发行版 `.deb` / `.rpm` 安装包、独立二进制 `.tar.gz` 与 `SHA256SUMS`。
+- GHCR 多架构容器镜像（`ghcr.io/lakakala/proxy-selector`，含 `linux/amd64` 与 `linux/arm64`）：正式版推送 `<version>`、`v<version>`、`<major>.<minor>` 与 `latest`；包含 `-` 的预发布标签（如 `v0.1.0-rc.1`）会自动标记为 GitHub Prerelease，且容器镜像仅推送 `<version>` 与 `v<version>`，不会覆盖 `latest`。

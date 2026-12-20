@@ -1,0 +1,47 @@
+# proxy-selector 容器默认配置
+# 更多配置示例位于容器内 /usr/share/doc/proxy-selector/examples/
+# 推荐通过挂载覆盖配置: -v ./config.yaml:/etc/proxy-selector/config.yaml:ro
+# 查看运行状态: docker exec <container> proxy-selector-ctl status
+
+data: /var/lib/proxy-selector
+
+# 可选日志配置（默认 level: info，format: text；命令行 -debug 会覆盖 level）
+# log:
+#   level: info   # debug | info | warn | error
+#   format: text  # text | json
+
+# 可选本地控制面配置（默认在 <data>/control.sock 启用，权限 0660）
+# control:
+#   enabled: true
+#   socket: /var/lib/proxy-selector/control.sock
+
+# 内置测速服务端示例（按需取消注释；也可省略下方 outputs 与 input_groups 仅运行测速服务端）：
+# probe_server:
+#   listen: "0.0.0.0:9090"
+#   token: "replace-with-your-secret-token"
+
+outputs:
+  - key: direct
+    type: direct
+  # 上游代理示例（按需取消注释并在下方 routers 中引用）：
+  # - key: main
+  #   type: url
+  #   options:
+  #     url: "https://subscription.example.com/list"
+  #     refresh: 6h
+  #   selection:
+  #     strategy: sticky
+  #     options:
+  #       ttl: 5m
+
+input_groups:
+  - inputs:
+      - type: socks5
+        options:
+          listen: "0.0.0.0:1080"
+      - type: http
+        options:
+          listen: "0.0.0.0:8080"
+    routers:
+      - type: all
+        output_key: direct

@@ -6,7 +6,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -155,6 +155,8 @@ jobs:
     name: Publish GitHub Release
     needs: [test, build]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
@@ -194,3 +196,172 @@ jobs:
             dist/*.rpm
             dist/*.tar.gz
             dist/SHA256SUMS
+
+  docker-build:
+    name: Build Container (${{ matrix.arch }})
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Prepare image metadata
+        id: vars
+        run: |
+          set -euo pipefail
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build native container image for verification (${{ matrix.arch }})
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          provenance: false
+          tags: proxy-selector:verify-${{ matrix.arch }}
+          build-args: |
+            VERSION=${{ steps.vars.outputs.version }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.vars.outputs.created }}
+            SOURCE=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: Verify native container image (${{ matrix.arch }})
+        run: |
+          ./packaging/docker/verify.sh \
+            "proxy-selector:verify-${{ matrix.arch }}" \
+            "${{ steps.vars.outputs.version }}" \
+            "${{ matrix.arch }}"
+
+      - name: Push verified container image by digest (${{ matrix.arch }})
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          build-args: |
+            VERSION=${{ steps.vars.outputs.version }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.vars.outputs.created }}
+            SOURCE=https://github.com/${{ github.repository }}
+          outputs: type=image,name=${{ steps.vars.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+
+      - name: Export image digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          IMAGE: ${{ steps.vars.outputs.image }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test -n "$DIGEST"
+          [[ "$DIGEST" == sha256:* ]]
+          mkdir -p /tmp/digests
+          printf '%s\n' "$DIGEST" > "/tmp/digests/${ARCH}.digest"
+          echo "Pushed ${IMAGE}@${DIGEST}"
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: /tmp/digests/${{ matrix.arch }}.digest
+          if-no-files-found: error
+
+  docker-manifest:
+    name: Publish Multi-Arch Container Manifest
+    needs: [docker-build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download image digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: docker-digest-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=${{ github.ref_name }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
+      - name: Create and verify multi-arch manifest list
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          AMD64_DIGEST="$(cat /tmp/digests/amd64.digest)"
+          ARM64_DIGEST="$(cat /tmp/digests/arm64.digest)"
+          [[ "$AMD64_DIGEST" == sha256:* ]]
+          [[ "$ARM64_DIGEST" == sha256:* ]]
+
+          tag_args=()
+          first_tag=""
+          while IFS= read -r tag; do
+            [[ -z "$tag" ]] && continue
+            tag_args+=(-t "$tag")
+            if [[ -z "$first_tag" ]]; then
+              first_tag="$tag"
+            fi
+          done <<< "$TAGS"
+          test "${#tag_args[@]}" -gt 0
+
+          docker buildx imagetools create \
+            "${tag_args[@]}" \
+            "${IMAGE}@${AMD64_DIGEST}" \
+            "${IMAGE}@${ARM64_DIGEST}"
+
+          echo "==> Inspecting published multi-arch manifest: ${first_tag}"
+          manifest_info="$(docker buildx imagetools inspect "$first_tag")"
+          echo "$manifest_info"
+          grep -q "linux/amd64" <<<"$manifest_info"
+          grep -q "linux/arm64" <<<"$manifest_info"

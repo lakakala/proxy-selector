@@ -1,0 +1,38 @@
+services:
+  proxy-selector:
+    image: ghcr.io/lakakala/proxy-selector:latest
+    # 如需本地构建而非拉取预构建镜像，取消下方 build 注释：
+    # build:
+    #   context: ../..
+    #   dockerfile: Dockerfile
+    container_name: proxy-selector
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:1080:1080/tcp"
+      - "127.0.0.1:1080:1080/udp"
+      - "127.0.0.1:8080:8080/tcp"
+    volumes:
+      # 取消注释以挂载宿主机自定义配置（需对容器非 root 用户 UID/GID 10001 可读，例如 0644）：
+      # - ./config.yaml:/etc/proxy-selector/config.yaml:ro
+      # 使用 Docker 命名卷自动继承镜像内 10001:10001 属主权限；
+      # 若改为宿主机目录挂载（如 ./data:/var/lib/proxy-selector），请先执行：
+      #   mkdir -p ./data && chown -R 10001:10001 ./data
+      - proxy-selector-data:/var/lib/proxy-selector
+    # 若在配置中禁用了 control（control.enabled: false）或仅运行无 data 的 probe_server，请注释掉 healthcheck：
+    healthcheck:
+      test: ["CMD", "proxy-selector-ctl", "status"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # 如需启用 Linux TPROXY 透明代理，替换 ports 为以下配置：
+    # network_mode: host
+    # user: "0:0"
+    # cap_add:
+    #   - NET_ADMIN
+    #   - NET_RAW
+
+volumes:
+  proxy-selector-data:

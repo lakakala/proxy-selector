@@ -679,6 +679,36 @@ func TestPackagingDefaultConfig(t *testing.T) {
 	}
 }
 
+func TestDockerDefaultConfig(t *testing.T) {
+	cfg, err := Load(filepath.Join("..", "..", "packaging", "docker", "config.yaml"))
+	if err != nil {
+		t.Fatalf("Load(packaging/docker/config.yaml) error = %v", err)
+	}
+	if cfg.DataDir != "/var/lib/proxy-selector" {
+		t.Fatalf("DataDir = %q, want %q", cfg.DataDir, "/var/lib/proxy-selector")
+	}
+	if !cfg.Control.Enabled || cfg.Control.Socket != "/var/lib/proxy-selector/control.sock" {
+		t.Fatalf("Control = %+v, want enabled at /var/lib/proxy-selector/control.sock", cfg.Control)
+	}
+	if len(cfg.Outputs) != 1 || cfg.Outputs[0].Type != OutputDirect || cfg.Outputs[0].Key != "direct" {
+		t.Fatalf("Outputs = %+v, want single direct output", cfg.Outputs)
+	}
+	if len(cfg.InputGroups) != 1 || len(cfg.InputGroups[0].Inputs) != 2 {
+		t.Fatalf("InputGroups = %+v, want 1 group with 2 inputs", cfg.InputGroups)
+	}
+	gotTypes := []string{cfg.InputGroups[0].Inputs[0].Type, cfg.InputGroups[0].Inputs[1].Type}
+	if !slices.Equal(gotTypes, []string{"socks5", "http"}) {
+		t.Fatalf("input types = %v, want [socks5 http]", gotTypes)
+	}
+	gotAddrs := []string{
+		cfg.InputGroups[0].Inputs[0].Options.ListenAddress(),
+		cfg.InputGroups[0].Inputs[1].Options.ListenAddress(),
+	}
+	if !slices.Equal(gotAddrs, []string{"0.0.0.0:1080", "0.0.0.0:8080"}) {
+		t.Fatalf("listen addresses = %v, want [0.0.0.0:1080 0.0.0.0:8080]", gotAddrs)
+	}
+}
+
 func TestProbeServerConfig(t *testing.T) {
 	t.Run("standalone_defaults", func(t *testing.T) {
 		cfg, err := Parse([]byte("probe_server:\n  token: my-secret\n"))
