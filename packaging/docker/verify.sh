@@ -116,8 +116,8 @@ assert data.get("config_path") == "/etc/proxy-selector/config.yaml", f"config_pa
 assert data.get("control_socket") == "/var/lib/proxy-selector/control.sock", f"control_socket={data.get('control_socket')!r}"
 
 inputs = {(i.get("type"), i.get("address")) for i in data.get("inputs", [])}
-assert ("socks5", "0.0.0.0:1080") in inputs, f"missing socks5 input in {inputs}"
-assert ("http", "0.0.0.0:8080") in inputs, f"missing http input in {inputs}"
+assert any(t == "socks5" and a in ("0.0.0.0:1080", "[::]:1080") for t, a in inputs), f"missing socks5 input in {inputs}"
+assert any(t == "http" and a in ("0.0.0.0:8080", "[::]:8080") for t, a in inputs), f"missing http input in {inputs}"
 
 outputs = {(o.get("key"), o.get("type")) for o in data.get("outputs", [])}
 assert ("direct", "direct") in outputs, f"missing direct output in {outputs}"
@@ -127,8 +127,8 @@ else
     grep -q "\"version\": \"${VERSION}\"" <<<"$STATUS_JSON"
     grep -q '"pid": 1' <<<"$STATUS_JSON"
     grep -q '"control_socket": "/var/lib/proxy-selector/control.sock"' <<<"$STATUS_JSON"
-    grep -q '"0.0.0.0:1080"' <<<"$STATUS_JSON"
-    grep -q '"0.0.0.0:8080"' <<<"$STATUS_JSON"
+    grep -Eq '"(0\.0\.0\.0|\[::\]):1080"' <<<"$STATUS_JSON"
+    grep -Eq '"(0\.0\.0\.0|\[::\]):8080"' <<<"$STATUS_JSON"
     grep -q '"direct"' <<<"$STATUS_JSON"
 fi
 
