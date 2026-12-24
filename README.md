@@ -300,7 +300,36 @@ proxy-selector-ctl conns list --protocol tcp --output main --source-ip 192.168.1
 proxy-selector-ctl conns close 12 15
 proxy-selector-ctl conns close --output main
 proxy-selector-ctl conns close --all
+
+# 查看 SQLite 持久化的域名/IP 流量排行（需先在配置中开启 traffic_stats）
+proxy-selector-ctl traffic --since 24h
+proxy-selector-ctl traffic --since 7d --output main --suffix google.com --limit 20
+proxy-selector-ctl traffic --merge-outputs --type domain --sort download
+
+# 查看按小时或按天的流量趋势（支持按域名、后缀、出口筛选）
+proxy-selector-ctl traffic history --since 24h --granularity hour
+proxy-selector-ctl traffic history --since 30d --granularity day --domain example.com
+
+# 手动清理历史流量记录
+proxy-selector-ctl traffic prune --before 30d
+proxy-selector-ctl traffic prune --domain example.com
+proxy-selector-ctl traffic prune --all
 ```
+
+## 域名流量统计（SQLite）
+
+`proxy-selector` 支持将每个域名与纯 IP 目标的 TCP/UDP 转发流量持久化到本地 SQLite 数据库（基于纯 Go 驱动 `modernc.org/sqlite`，零 CGO 依赖）。该功能**默认关闭**，需在 `config.yaml` 顶层显式添加 `traffic_stats` 块开启：
+
+```yaml
+traffic_stats:
+  enabled: true                 # 默认 false，需显式开启
+  database: ./data/traffic.db   # 可选，默认 <data>/traffic.db；相对路径按配置文件目录解析
+  retention_days: 30            # 可选，默认 30 天自动清理过期数据；设为 0 表示永久保留
+  flush_interval: 10s           # 可选，默认 10s；内存增量批量刷入 SQLite 的周期
+```
+
+- **统计粒度与维度**：在 `domain_traffic_hourly` 表中按 UTC 小时时间桶（`bucket_start`）和 `(domain, output_key)` 聚合记录 `upload_bytes`、`download_bytes`、`connections` 与 `last_seen`，通过 `is_ip`（`0` 域名 / `1` 纯 IP，含 Linux TPROXY）区分目标类型；内部 Geo 数据下载与节点健康探测不计入统计。
+- **低开销与一致性**：数据转发热路径仅做原子计数、无锁零分配；后台以 WAL 模式定期单事务批量 UPSERT 落盘，长连接跨小时流量可准确拆分至对应小时桶；通过 `proxy-selector-ctl traffic` 查询前会自动触发即时刷新，进程优雅退出时同步刷盘关闭。
 
 ## 验证
 

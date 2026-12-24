@@ -20,6 +20,7 @@ import (
 	"proxy-selector/internal/routing"
 	"proxy-selector/internal/speedtest"
 	"proxy-selector/internal/strategy"
+	"proxy-selector/internal/traffic"
 )
 
 type Options struct {
@@ -40,6 +41,7 @@ type Service struct {
 	geodata     *geodata.Store
 	probeServer *speedtest.Server
 	tracker     *forward.ConnTracker
+	traffic     *traffic.Recorder
 	control     *control.Server
 
 	version    string
@@ -79,12 +81,27 @@ func ListenWithOptions(ctx context.Context, cfg config.Config, opts Options) (*S
 		logFormat:  logFormat,
 		startedAt:  time.Now(),
 	}
+	if cfg.TrafficStats.Enabled {
+		rec, err := traffic.Open(traffic.Config{
+			Enabled:       cfg.TrafficStats.Enabled,
+			Database:      cfg.TrafficStats.Database,
+			RetentionDays: cfg.TrafficStats.RetentionDays,
+			FlushInterval: cfg.TrafficStats.FlushInterval,
+		})
+		if err != nil {
+			service.Close()
+			return nil, fmt.Errorf("traffic_stats: %w", err)
+		}
+		service.traffic = rec
+	}
 	if len(cfg.InputGroups) > 0 {
 		if strings.TrimSpace(cfg.DataDir) == "" {
+			service.Close()
 			return nil, errors.New("data must specify a non-empty directory path")
 		}
 		store, err := geodata.NewStore(cfg.DataDir, cfg.Geodata, cfg.GeoRequirements)
 		if err != nil {
+			service.Close()
 			return nil, err
 		}
 		service.geodata = store
@@ -122,6 +139,7 @@ func ListenWithOptions(ctx context.Context, cfg config.Config, opts Options) (*S
 					SelectWithMeta: selectWithMeta,
 					Input:          &forward.InputMeta{Type: entry.Type, Group: i},
 					Tracker:        service.tracker,
+					Traffic:        service.traffic,
 				}
 				address := entry.Options.ListenAddress()
 				endpoint, err := entry.Options.Bind(ctx, router)
@@ -228,6 +246,11 @@ func (s *Service) Close() {
 	if s.control != nil {
 		_ = s.control.Close()
 	}
+	if s.traffic != nil {
+		if err := s.traffic.Close(); err != nil {
+			slog.Warn("close traffic stats database failed", "error", err)
+		}
+	}
 }
 
 func (s *Service) Serve(ctx context.Context) error {
@@ -321,6 +344,15 @@ func (s *Service) Serve(ctx context.Context) error {
 				cancel()
 			})
 		})
+	}
+	if s.traffic != nil {
+		tcfg := s.traffic.Config()
+		slog.Info("traffic stats enabled",
+			"database", tcfg.Database,
+			"retention_days", tcfg.RetentionDays,
+			"flush_interval", tcfg.FlushInterval,
+		)
+		workers.Go(func() { s.traffic.Run(ctx) })
 	}
 	workers.Wait()
 	return firstFailure

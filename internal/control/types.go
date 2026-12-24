@@ -34,20 +34,28 @@ func (e *APIError) Error() string {
 }
 
 type StatusResponse struct {
-	Version           string             `json:"version"`
-	PID               int                `json:"pid"`
-	StartedAt         time.Time          `json:"started_at"`
-	Uptime            string             `json:"uptime"`
-	UptimeNS          int64              `json:"uptime_ns"`
-	ConfigPath        string             `json:"config_path,omitempty"`
-	LogLevel          string             `json:"log_level"`
-	LogFormat         string             `json:"log_format"`
-	ControlSocket     string             `json:"control_socket"`
-	ActiveConnections int                `json:"active_connections"`
-	Inputs            []InputStatus      `json:"inputs"`
-	ProbeServer       *ProbeServerStatus `json:"probe_server,omitempty"`
-	Outputs           []OutputStatus     `json:"outputs"`
-	Geodata           []GeodataStatus    `json:"geodata,omitempty"`
+	Version           string              `json:"version"`
+	PID               int                 `json:"pid"`
+	StartedAt         time.Time           `json:"started_at"`
+	Uptime            string              `json:"uptime"`
+	UptimeNS          int64               `json:"uptime_ns"`
+	ConfigPath        string              `json:"config_path,omitempty"`
+	LogLevel          string              `json:"log_level"`
+	LogFormat         string              `json:"log_format"`
+	ControlSocket     string              `json:"control_socket"`
+	ActiveConnections int                 `json:"active_connections"`
+	TrafficStats      *TrafficStatsStatus `json:"traffic_stats,omitempty"`
+	Inputs            []InputStatus       `json:"inputs"`
+	ProbeServer       *ProbeServerStatus  `json:"probe_server,omitempty"`
+	Outputs           []OutputStatus      `json:"outputs"`
+	Geodata           []GeodataStatus     `json:"geodata,omitempty"`
+}
+
+type TrafficStatsStatus struct {
+	Enabled       bool   `json:"enabled"`
+	Database      string `json:"database,omitempty"`
+	RetentionDays int    `json:"retention_days"`
+	FlushInterval string `json:"flush_interval,omitempty"`
 }
 
 type InputStatus struct {
@@ -240,6 +248,90 @@ type CloseConnectionsResponse struct {
 	IDs    []uint64 `json:"ids"`
 }
 
+type TrafficDomainsQuery struct {
+	Since      *time.Time
+	Until      *time.Time
+	Domain     string
+	Suffix     string
+	OutputKey  string
+	TargetType string
+	ByOutput   bool
+	Sort       string
+	Limit      int
+	Offset     int
+}
+
+type DomainTrafficEntry struct {
+	Domain        string    `json:"domain"`
+	OutputKey     string    `json:"output_key,omitempty"`
+	IsIP          bool      `json:"is_ip"`
+	UploadBytes   int64     `json:"upload_bytes"`
+	DownloadBytes int64     `json:"download_bytes"`
+	TotalBytes    int64     `json:"total_bytes"`
+	Connections   int64     `json:"connections"`
+	LastSeen      time.Time `json:"last_seen"`
+}
+
+type TrafficSummary struct {
+	UploadBytes   int64 `json:"upload_bytes"`
+	DownloadBytes int64 `json:"download_bytes"`
+	TotalBytes    int64 `json:"total_bytes"`
+	Connections   int64 `json:"connections"`
+	TotalEntries  int   `json:"total_entries"`
+}
+
+type TrafficDomainsResponse struct {
+	Since    *time.Time           `json:"since,omitempty"`
+	Until    *time.Time           `json:"until,omitempty"`
+	ByOutput bool                 `json:"by_output"`
+	Summary  TrafficSummary       `json:"summary"`
+	Entries  []DomainTrafficEntry `json:"entries"`
+}
+
+type TrafficBucketsQuery struct {
+	Since          *time.Time
+	Until          *time.Time
+	Domain         string
+	Suffix         string
+	OutputKey      string
+	TargetType     string
+	Granularity    string
+	TZOffsetSecond int
+}
+
+type TrafficBucketEntry struct {
+	BucketStart   time.Time `json:"bucket_start"`
+	UploadBytes   int64     `json:"upload_bytes"`
+	DownloadBytes int64     `json:"download_bytes"`
+	TotalBytes    int64     `json:"total_bytes"`
+	Connections   int64     `json:"connections"`
+}
+
+type TrafficBucketsResponse struct {
+	Since       *time.Time           `json:"since,omitempty"`
+	Until       *time.Time           `json:"until,omitempty"`
+	Granularity string               `json:"granularity"`
+	Summary     TrafficSummary       `json:"summary"`
+	Buckets     []TrafficBucketEntry `json:"buckets"`
+}
+
+type TrafficDeleteFilter struct {
+	Before    *time.Time
+	Domain    string
+	OutputKey string
+	All       bool
+}
+
+func (f TrafficDeleteFilter) HasFilter() bool {
+	return f.Before != nil ||
+		strings.TrimSpace(f.Domain) != "" ||
+		strings.TrimSpace(f.OutputKey) != ""
+}
+
+type TrafficDeleteResponse struct {
+	DeletedRows int64 `json:"deleted_rows"`
+}
+
 // Backend is implemented by internal/service to serve control plane operations.
 type Backend interface {
 	Status(ctx context.Context) StatusResponse
@@ -251,4 +343,7 @@ type Backend interface {
 	Connections(ctx context.Context, filter ConnectionFilter) []ConnectionInfo
 	CloseConnection(ctx context.Context, id uint64) bool
 	CloseConnections(ctx context.Context, filter ConnectionFilter) []uint64
+	TrafficDomains(ctx context.Context, query TrafficDomainsQuery) (TrafficDomainsResponse, error)
+	TrafficBuckets(ctx context.Context, query TrafficBucketsQuery) (TrafficBucketsResponse, error)
+	DeleteTraffic(ctx context.Context, filter TrafficDeleteFilter) (TrafficDeleteResponse, error)
 }

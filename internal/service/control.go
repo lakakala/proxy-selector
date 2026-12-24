@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"proxy-selector/internal/control"
 	"proxy-selector/internal/forward"
+	"proxy-selector/internal/traffic"
 )
 
 var _ control.Backend = (*Service)(nil)
@@ -52,6 +54,16 @@ func (s *Service) Status(_ context.Context) control.StatusResponse {
 			geoStatuses = append(geoStatuses, item)
 		}
 	}
+	var trafficStatus *control.TrafficStatsStatus
+	if s.traffic != nil {
+		tcfg := s.traffic.Config()
+		trafficStatus = &control.TrafficStatsStatus{
+			Enabled:       true,
+			Database:      tcfg.Database,
+			RetentionDays: tcfg.RetentionDays,
+			FlushInterval: tcfg.FlushInterval.String(),
+		}
+	}
 	return control.StatusResponse{
 		Version:           s.version,
 		PID:               os.Getpid(),
@@ -63,6 +75,7 @@ func (s *Service) Status(_ context.Context) control.StatusResponse {
 		LogFormat:         s.logFormat,
 		ControlSocket:     s.ControlSocket(),
 		ActiveConnections: s.tracker.Count(),
+		TrafficStats:      trafficStatus,
 		Inputs:            inputs,
 		ProbeServer:       probeSrv,
 		Outputs:           s.outputs.outputsStatus(),
@@ -153,6 +166,116 @@ func (s *Service) CloseConnection(_ context.Context, id uint64) bool {
 
 func (s *Service) CloseConnections(_ context.Context, filter control.ConnectionFilter) []uint64 {
 	return s.tracker.CloseMatching(toForwardFilter(filter))
+}
+
+func (s *Service) TrafficDomains(ctx context.Context, query control.TrafficDomainsQuery) (control.TrafficDomainsResponse, error) {
+	if s.traffic == nil {
+		return control.TrafficDomainsResponse{}, fmt.Errorf("%w: traffic_stats is disabled (set traffic_stats.enabled: true in config)", control.ErrUnavailable)
+	}
+	res, err := s.traffic.QueryDomains(ctx, traffic.DomainsQuery{
+		Since:      query.Since,
+		Until:      query.Until,
+		Domain:     query.Domain,
+		Suffix:     query.Suffix,
+		OutputKey:  query.OutputKey,
+		TargetType: query.TargetType,
+		ByOutput:   query.ByOutput,
+		Sort:       query.Sort,
+		Limit:      query.Limit,
+		Offset:     query.Offset,
+	})
+	if err != nil {
+		return control.TrafficDomainsResponse{}, mapTrafficError(err)
+	}
+	entries := make([]control.DomainTrafficEntry, 0, len(res.Entries))
+	for _, e := range res.Entries {
+		entries = append(entries, control.DomainTrafficEntry{
+			Domain:        e.Domain,
+			OutputKey:     e.OutputKey,
+			IsIP:          e.IsIP,
+			UploadBytes:   e.UploadBytes,
+			DownloadBytes: e.DownloadBytes,
+			TotalBytes:    e.TotalBytes,
+			Connections:   e.Connections,
+			LastSeen:      e.LastSeen,
+		})
+	}
+	return control.TrafficDomainsResponse{
+		Since:    query.Since,
+		Until:    query.Until,
+		ByOutput: res.ByOutput,
+		Summary:  toControlTrafficSummary(res.Summary),
+		Entries:  entries,
+	}, nil
+}
+
+func (s *Service) TrafficBuckets(ctx context.Context, query control.TrafficBucketsQuery) (control.TrafficBucketsResponse, error) {
+	if s.traffic == nil {
+		return control.TrafficBucketsResponse{}, fmt.Errorf("%w: traffic_stats is disabled (set traffic_stats.enabled: true in config)", control.ErrUnavailable)
+	}
+	res, err := s.traffic.QueryBuckets(ctx, traffic.BucketsQuery{
+		Since:          query.Since,
+		Until:          query.Until,
+		Domain:         query.Domain,
+		Suffix:         query.Suffix,
+		OutputKey:      query.OutputKey,
+		TargetType:     query.TargetType,
+		Granularity:    query.Granularity,
+		TZOffsetSecond: query.TZOffsetSecond,
+	})
+	if err != nil {
+		return control.TrafficBucketsResponse{}, mapTrafficError(err)
+	}
+	buckets := make([]control.TrafficBucketEntry, 0, len(res.Buckets))
+	for _, b := range res.Buckets {
+		buckets = append(buckets, control.TrafficBucketEntry{
+			BucketStart:   b.BucketStart,
+			UploadBytes:   b.UploadBytes,
+			DownloadBytes: b.DownloadBytes,
+			TotalBytes:    b.TotalBytes,
+			Connections:   b.Connections,
+		})
+	}
+	return control.TrafficBucketsResponse{
+		Since:       query.Since,
+		Until:       query.Until,
+		Granularity: res.Granularity,
+		Summary:     toControlTrafficSummary(res.Summary),
+		Buckets:     buckets,
+	}, nil
+}
+
+func (s *Service) DeleteTraffic(ctx context.Context, filter control.TrafficDeleteFilter) (control.TrafficDeleteResponse, error) {
+	if s.traffic == nil {
+		return control.TrafficDeleteResponse{}, fmt.Errorf("%w: traffic_stats is disabled (set traffic_stats.enabled: true in config)", control.ErrUnavailable)
+	}
+	deleted, err := s.traffic.Delete(ctx, traffic.DeleteFilter{
+		Before:    filter.Before,
+		Domain:    filter.Domain,
+		OutputKey: filter.OutputKey,
+		All:       filter.All,
+	})
+	if err != nil {
+		return control.TrafficDeleteResponse{}, mapTrafficError(err)
+	}
+	return control.TrafficDeleteResponse{DeletedRows: deleted}, nil
+}
+
+func toControlTrafficSummary(s traffic.Summary) control.TrafficSummary {
+	return control.TrafficSummary{
+		UploadBytes:   s.UploadBytes,
+		DownloadBytes: s.DownloadBytes,
+		TotalBytes:    s.TotalBytes,
+		Connections:   s.Connections,
+		TotalEntries:  s.TotalEntries,
+	}
+}
+
+func mapTrafficError(err error) error {
+	if errors.Is(err, traffic.ErrInvalidQuery) {
+		return fmt.Errorf("%w: %v", control.ErrBadRequest, err)
+	}
+	return err
 }
 
 func toForwardFilter(filter control.ConnectionFilter) forward.ConnectionFilter {

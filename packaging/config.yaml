@@ -14,6 +14,13 @@ data: /var/lib/proxy-selector
 #   enabled: true
 #   socket: /var/lib/proxy-selector/control.sock
 
+# 可选 SQLite 域名流量统计（默认关闭；开启后按小时聚合记录各域名/IP 与出口的上下行流量）
+# traffic_stats:
+#   enabled: true
+#   database: /var/lib/proxy-selector/traffic.db
+#   retention_days: 30   # 保留天数，0 表示永久保留不自动清理
+#   flush_interval: 10s  # 内存增量批量写入 SQLite 的周期
+
 # 内置测速服务端示例（按需取消注释；也可省略下方 outputs 与 input_groups 仅运行测速服务端）：
 # probe_server:
 #   listen: "0.0.0.0:9090"

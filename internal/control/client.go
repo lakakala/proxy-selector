@@ -126,6 +126,91 @@ func (c *Client) CloseConnections(ctx context.Context, all bool, filter Connecti
 	return resp, err
 }
 
+func (c *Client) TrafficDomains(ctx context.Context, query TrafficDomainsQuery) (TrafficDomainsResponse, error) {
+	q := url.Values{}
+	if query.Since != nil {
+		q.Set("since", query.Since.UTC().Format(time.RFC3339))
+	}
+	if query.Until != nil {
+		q.Set("until", query.Until.UTC().Format(time.RFC3339))
+	}
+	if s := strings.TrimSpace(query.Domain); s != "" {
+		q.Set("domain", s)
+	}
+	if s := strings.TrimSpace(query.Suffix); s != "" {
+		q.Set("suffix", s)
+	}
+	if s := strings.TrimSpace(query.OutputKey); s != "" {
+		q.Set("output", s)
+	}
+	if s := strings.TrimSpace(query.TargetType); s != "" {
+		q.Set("target_type", s)
+	}
+	q.Set("by_output", strconv.FormatBool(query.ByOutput))
+	if s := strings.TrimSpace(query.Sort); s != "" {
+		q.Set("sort", s)
+	}
+	if query.Limit >= 0 {
+		q.Set("limit", strconv.Itoa(query.Limit))
+	}
+	if query.Offset > 0 {
+		q.Set("offset", strconv.Itoa(query.Offset))
+	}
+	var resp TrafficDomainsResponse
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/traffic/domains", q, &resp)
+	return resp, err
+}
+
+func (c *Client) TrafficBuckets(ctx context.Context, query TrafficBucketsQuery) (TrafficBucketsResponse, error) {
+	q := url.Values{}
+	if query.Since != nil {
+		q.Set("since", query.Since.UTC().Format(time.RFC3339))
+	}
+	if query.Until != nil {
+		q.Set("until", query.Until.UTC().Format(time.RFC3339))
+	}
+	if s := strings.TrimSpace(query.Domain); s != "" {
+		q.Set("domain", s)
+	}
+	if s := strings.TrimSpace(query.Suffix); s != "" {
+		q.Set("suffix", s)
+	}
+	if s := strings.TrimSpace(query.OutputKey); s != "" {
+		q.Set("output", s)
+	}
+	if s := strings.TrimSpace(query.TargetType); s != "" {
+		q.Set("target_type", s)
+	}
+	if s := strings.TrimSpace(query.Granularity); s != "" {
+		q.Set("granularity", s)
+	}
+	if query.TZOffsetSecond != 0 {
+		q.Set("tz_offset", strconv.Itoa(query.TZOffsetSecond))
+	}
+	var resp TrafficBucketsResponse
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/traffic/buckets", q, &resp)
+	return resp, err
+}
+
+func (c *Client) DeleteTraffic(ctx context.Context, filter TrafficDeleteFilter) (TrafficDeleteResponse, error) {
+	q := url.Values{}
+	if filter.All {
+		q.Set("all", "true")
+	}
+	if filter.Before != nil {
+		q.Set("before", filter.Before.UTC().Format(time.RFC3339))
+	}
+	if s := strings.TrimSpace(filter.Domain); s != "" {
+		q.Set("domain", s)
+	}
+	if s := strings.TrimSpace(filter.OutputKey); s != "" {
+		q.Set("output", s)
+	}
+	var resp TrafficDeleteResponse
+	err := c.doJSON(ctx, http.MethodDelete, "/api/v1/traffic", q, &resp)
+	return resp, err
+}
+
 func filterQuery(filter ConnectionFilter) url.Values {
 	q := url.Values{}
 	if s := strings.TrimSpace(filter.Protocol); s != "" {

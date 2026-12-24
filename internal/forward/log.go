@@ -277,13 +277,19 @@ func (r Router) logAttemptFailure(ctx context.Context, attrs []any, nodes []stri
 
 type trackedConn struct {
 	net.Conn
-	start    time.Time
-	attrs    []any
-	upload   atomic.Int64
-	download atomic.Int64
-	closed   sync.Once
-	tracker  *ConnTracker
-	connID   uint64
+	start           time.Time
+	attrs           []any
+	upload          atomic.Int64
+	download        atomic.Int64
+	pendingUpload   atomic.Int64
+	pendingDownload atomic.Int64
+	closed          sync.Once
+	tracker         *ConnTracker
+	connID          uint64
+	traffic         TrafficRecorder
+	trafficKey      TrafficKey
+	trafficClosed   atomic.Bool
+	stopTraffic     func(time.Time)
 }
 
 func wrapTrackedConn(conn net.Conn, attrs []any) *trackedConn {
@@ -308,10 +314,24 @@ func (c *trackedConn) attachTracker(tracker *ConnTracker, meta connectionMeta) {
 	})
 }
 
+func (c *trackedConn) attachTraffic(recorder TrafficRecorder, key TrafficKey) {
+	c.traffic = recorder
+	c.trafficKey = key
+	c.stopTraffic = recorder.Track(key, c.start, func() (int64, int64) {
+		return c.pendingUpload.Swap(0), c.pendingDownload.Swap(0)
+	})
+}
+
 func (c *trackedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		c.download.Add(int64(n))
+		c.pendingDownload.Add(int64(n))
+		if c.trafficClosed.Load() && c.traffic != nil {
+			if rem := c.pendingDownload.Swap(0); rem > 0 {
+				c.traffic.AddDelta(c.trafficKey, 0, rem, time.Now())
+			}
+		}
 	}
 	return n, err
 }
@@ -320,6 +340,12 @@ func (c *trackedConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	if n > 0 {
 		c.upload.Add(int64(n))
+		c.pendingUpload.Add(int64(n))
+		if c.trafficClosed.Load() && c.traffic != nil {
+			if rem := c.pendingUpload.Swap(0); rem > 0 {
+				c.traffic.AddDelta(c.trafficKey, rem, 0, time.Now())
+			}
+		}
 	}
 	return n, err
 }
@@ -329,6 +355,10 @@ func (c *trackedConn) Close() error {
 	c.closed.Do(func() {
 		if c.tracker != nil {
 			c.tracker.unregister(c.connID)
+		}
+		if c.stopTraffic != nil {
+			c.trafficClosed.Store(true)
+			c.stopTraffic(time.Now())
 		}
 		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 			fields := append(slices.Clone(c.attrs),
@@ -347,13 +377,19 @@ func (c *trackedConn) NetConn() net.Conn { return c.Conn }
 
 type trackedPacketConn struct {
 	net.PacketConn
-	start    time.Time
-	attrs    []any
-	upload   atomic.Int64
-	download atomic.Int64
-	closed   sync.Once
-	tracker  *ConnTracker
-	connID   uint64
+	start           time.Time
+	attrs           []any
+	upload          atomic.Int64
+	download        atomic.Int64
+	pendingUpload   atomic.Int64
+	pendingDownload atomic.Int64
+	closed          sync.Once
+	tracker         *ConnTracker
+	connID          uint64
+	traffic         TrafficRecorder
+	trafficKey      TrafficKey
+	trafficClosed   atomic.Bool
+	stopTraffic     func(time.Time)
 }
 
 func wrapTrackedPacketConn(conn net.PacketConn, initialUpload int, attrs []any) *trackedPacketConn {
@@ -364,6 +400,7 @@ func wrapTrackedPacketConn(conn net.PacketConn, initialUpload int, attrs []any) 
 	}
 	if initialUpload > 0 {
 		wrapped.upload.Store(int64(initialUpload))
+		wrapped.pendingUpload.Store(int64(initialUpload))
 	}
 	return wrapped
 }
@@ -382,10 +419,24 @@ func (c *trackedPacketConn) attachTracker(tracker *ConnTracker, meta connectionM
 	})
 }
 
+func (c *trackedPacketConn) attachTraffic(recorder TrafficRecorder, key TrafficKey) {
+	c.traffic = recorder
+	c.trafficKey = key
+	c.stopTraffic = recorder.Track(key, c.start, func() (int64, int64) {
+		return c.pendingUpload.Swap(0), c.pendingDownload.Swap(0)
+	})
+}
+
 func (c *trackedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, addr, err := c.PacketConn.ReadFrom(p)
 	if n > 0 {
 		c.download.Add(int64(n))
+		c.pendingDownload.Add(int64(n))
+		if c.trafficClosed.Load() && c.traffic != nil {
+			if rem := c.pendingDownload.Swap(0); rem > 0 {
+				c.traffic.AddDelta(c.trafficKey, 0, rem, time.Now())
+			}
+		}
 	}
 	return n, addr, err
 }
@@ -394,6 +445,12 @@ func (c *trackedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	n, err := c.PacketConn.WriteTo(p, addr)
 	if n > 0 {
 		c.upload.Add(int64(n))
+		c.pendingUpload.Add(int64(n))
+		if c.trafficClosed.Load() && c.traffic != nil {
+			if rem := c.pendingUpload.Swap(0); rem > 0 {
+				c.traffic.AddDelta(c.trafficKey, rem, 0, time.Now())
+			}
+		}
 	}
 	return n, err
 }
@@ -403,6 +460,10 @@ func (c *trackedPacketConn) Close() error {
 	c.closed.Do(func() {
 		if c.tracker != nil {
 			c.tracker.unregister(c.connID)
+		}
+		if c.stopTraffic != nil {
+			c.trafficClosed.Store(true)
+			c.stopTraffic(time.Now())
 		}
 		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 			fields := append(slices.Clone(c.attrs),

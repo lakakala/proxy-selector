@@ -24,12 +24,19 @@ type stubBackend struct {
 	geoErr       error
 	conns        []ConnectionInfo
 	closedIDs    map[uint64]bool
+	trafficDom   TrafficDomainsResponse
+	trafficBkt   TrafficBucketsResponse
+	trafficDel   TrafficDeleteResponse
+	trafficErr   error
 
-	lastOutputKey string
-	lastHistory   bool
-	lastWait      bool
-	lastDataset   string
-	lastFilter    ConnectionFilter
+	lastOutputKey     string
+	lastHistory       bool
+	lastWait          bool
+	lastDataset       string
+	lastFilter        ConnectionFilter
+	lastDomainsQuery  TrafficDomainsQuery
+	lastBucketsQuery  TrafficBucketsQuery
+	lastDeleteFilter  TrafficDeleteFilter
 }
 
 func (b *stubBackend) Status(context.Context) StatusResponse { return b.status }
@@ -69,6 +76,18 @@ func (b *stubBackend) CloseConnections(_ context.Context, filter ConnectionFilte
 	}
 	return ids
 }
+func (b *stubBackend) TrafficDomains(_ context.Context, query TrafficDomainsQuery) (TrafficDomainsResponse, error) {
+	b.lastDomainsQuery = query
+	return b.trafficDom, b.trafficErr
+}
+func (b *stubBackend) TrafficBuckets(_ context.Context, query TrafficBucketsQuery) (TrafficBucketsResponse, error) {
+	b.lastBucketsQuery = query
+	return b.trafficBkt, b.trafficErr
+}
+func (b *stubBackend) DeleteTraffic(_ context.Context, filter TrafficDeleteFilter) (TrafficDeleteResponse, error) {
+	b.lastDeleteFilter = filter
+	return b.trafficDel, b.trafficErr
+}
 
 func shortTempDir(t *testing.T) string {
 	t.Helper()
@@ -106,6 +125,17 @@ func TestServerAndClientRoundTrip(t *testing.T) {
 		geoResults: []GeodataRefreshResult{{Name: "geosite", Path: "/tmp/geosite", UpdatedAt: &now}},
 		conns:      []ConnectionInfo{{ID: 7, Protocol: "tcp", Input: "socks5", SourceIP: "127.0.0.1", SourcePort: 5000, Destination: "example.com:443"}},
 		closedIDs:  map[uint64]bool{7: true},
+		trafficDom: TrafficDomainsResponse{
+			ByOutput: true,
+			Summary:  TrafficSummary{UploadBytes: 100, DownloadBytes: 200, TotalBytes: 300, Connections: 2, TotalEntries: 1},
+			Entries:  []DomainTrafficEntry{{Domain: "example.com", OutputKey: "main", UploadBytes: 100, DownloadBytes: 200, TotalBytes: 300, Connections: 2, LastSeen: now}},
+		},
+		trafficBkt: TrafficBucketsResponse{
+			Granularity: "day",
+			Summary:     TrafficSummary{UploadBytes: 100, DownloadBytes: 200, TotalBytes: 300, Connections: 2, TotalEntries: 1},
+			Buckets:     []TrafficBucketEntry{{BucketStart: now.Truncate(time.Hour), UploadBytes: 100, DownloadBytes: 200, TotalBytes: 300, Connections: 2}},
+		},
+		trafficDel: TrafficDeleteResponse{DeletedRows: 4},
 	}
 
 	srv, err := Listen(t.Context(), sock, backend)
@@ -186,6 +216,50 @@ func TestServerAndClientRoundTrip(t *testing.T) {
 	if err != nil || closedAll.Closed != 1 {
 		t.Fatalf("CloseConnections(all) = %+v, %v", closedAll, err)
 	}
+
+	since := now.Add(-24 * time.Hour)
+	domResp, err := client.TrafficDomains(t.Context(), TrafficDomainsQuery{
+		Since:      &since,
+		Suffix:     "example.com",
+		OutputKey:  "main",
+		TargetType: "domain",
+		ByOutput:   false,
+		Sort:       "download",
+		Limit:      25,
+		Offset:     5,
+	})
+	if err != nil || len(domResp.Entries) != 1 || backend.lastDomainsQuery.ByOutput || backend.lastDomainsQuery.Limit != 25 || backend.lastDomainsQuery.Offset != 5 || backend.lastDomainsQuery.Suffix != "example.com" {
+		t.Fatalf("TrafficDomains = %+v, %v (query=%+v)", domResp, err, backend.lastDomainsQuery)
+	}
+
+	bktResp, err := client.TrafficBuckets(t.Context(), TrafficBucketsQuery{
+		Since:          &since,
+		Domain:         "example.com",
+		Granularity:    "day",
+		TZOffsetSecond: 8 * 3600,
+	})
+	if err != nil || len(bktResp.Buckets) != 1 || backend.lastBucketsQuery.Granularity != "day" || backend.lastBucketsQuery.TZOffsetSecond != 8*3600 {
+		t.Fatalf("TrafficBuckets = %+v, %v (query=%+v)", bktResp, err, backend.lastBucketsQuery)
+	}
+
+	if _, err := client.DeleteTraffic(t.Context(), TrafficDeleteFilter{}); err == nil {
+		t.Fatal("expected 400 error deleting traffic with empty filter")
+	}
+	if _, err := client.DeleteTraffic(t.Context(), TrafficDeleteFilter{All: true, Domain: "example.com"}); err == nil {
+		t.Fatal("expected 400 error deleting traffic with all=true and domain filter")
+	}
+	delResp, err := client.DeleteTraffic(t.Context(), TrafficDeleteFilter{Before: &since})
+	if err != nil || delResp.DeletedRows != 4 || backend.lastDeleteFilter.Before == nil {
+		t.Fatalf("DeleteTraffic = %+v, %v (filter=%+v)", delResp, err, backend.lastDeleteFilter)
+	}
+
+	backend.trafficErr = ErrUnavailable
+	if _, err := client.TrafficDomains(t.Context(), TrafficDomainsQuery{Limit: 10}); err == nil {
+		t.Fatal("expected 503 error when traffic stats unavailable")
+	} else if apiErr, ok := err.(*APIError); !ok || apiErr.StatusCode != 503 {
+		t.Fatalf("TrafficDomains unavailable err = %T %v, want APIError 503", err, err)
+	}
+	backend.trafficErr = nil
 
 	// Shut down server and verify socket cleanup.
 	cancel()

@@ -21,6 +21,17 @@ func formatStatus(w io.Writer, s control.StatusResponse) error {
 	fmt.Fprintf(w, "Log:                level=%s format=%s\n", fallback(s.LogLevel, "-"), fallback(s.LogFormat, "-"))
 	fmt.Fprintf(w, "Control Socket:     %s\n", fallback(s.ControlSocket, "-"))
 	fmt.Fprintf(w, "Active Connections: %d\n", s.ActiveConnections)
+	if s.TrafficStats != nil && s.TrafficStats.Enabled {
+		retention := "forever"
+		if s.TrafficStats.RetentionDays > 0 {
+			retention = fmt.Sprintf("%dd", s.TrafficStats.RetentionDays)
+		}
+		fmt.Fprintf(w, "Traffic Stats:      enabled (%s, retention=%s, flush=%s)\n",
+			fallback(s.TrafficStats.Database, "-"),
+			retention,
+			fallback(s.TrafficStats.FlushInterval, "-"),
+		)
+	}
 
 	if len(s.Inputs) > 0 {
 		fmt.Fprintln(w, "\nInputs:")
@@ -350,6 +361,102 @@ func formatClosedConnections(w io.Writer, resp control.CloseConnectionsResponse)
 	return err
 }
 
+func formatTrafficDomains(w io.Writer, resp control.TrafficDomainsResponse) error {
+	if len(resp.Entries) == 0 {
+		_, err := fmt.Fprintln(w, "No traffic records found.")
+		return err
+	}
+	tw := newTabWriter(w)
+	if resp.ByOutput {
+		fmt.Fprintln(tw, "DOMAIN\tOUTPUT\tTYPE\tUP\tDOWN\tTOTAL\tCONNS\tLAST SEEN")
+	} else {
+		fmt.Fprintln(tw, "DOMAIN\tTYPE\tUP\tDOWN\tTOTAL\tCONNS\tLAST SEEN")
+	}
+	for _, e := range resp.Entries {
+		kind := "domain"
+		if e.IsIP {
+			kind = "ip"
+		}
+		var lastSeenPtr *time.Time
+		if !e.LastSeen.IsZero() {
+			ts := e.LastSeen
+			lastSeenPtr = &ts
+		}
+		if resp.ByOutput {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
+				e.Domain,
+				fallback(e.OutputKey, "-"),
+				kind,
+				formatBytes(e.UploadBytes),
+				formatBytes(e.DownloadBytes),
+				formatBytes(e.TotalBytes),
+				e.Connections,
+				formatTimePtr(lastSeenPtr),
+			)
+		} else {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
+				e.Domain,
+				kind,
+				formatBytes(e.UploadBytes),
+				formatBytes(e.DownloadBytes),
+				formatBytes(e.TotalBytes),
+				e.Connections,
+				formatTimePtr(lastSeenPtr),
+			)
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(w, "\nTotal: %d/%d entries | up=%s down=%s total=%s conns=%d\n",
+		len(resp.Entries),
+		resp.Summary.TotalEntries,
+		formatBytes(resp.Summary.UploadBytes),
+		formatBytes(resp.Summary.DownloadBytes),
+		formatBytes(resp.Summary.TotalBytes),
+		resp.Summary.Connections,
+	)
+	return err
+}
+
+func formatTrafficBuckets(w io.Writer, resp control.TrafficBucketsResponse) error {
+	if len(resp.Buckets) == 0 {
+		_, err := fmt.Fprintln(w, "No traffic records found.")
+		return err
+	}
+	tw := newTabWriter(w)
+	fmt.Fprintln(tw, "BUCKET\tUP\tDOWN\tTOTAL\tCONNS")
+	layout := "2006-01-02 15:04"
+	if resp.Granularity == "day" {
+		layout = "2006-01-02"
+	}
+	for _, b := range resp.Buckets {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\n",
+			b.BucketStart.Local().Format(layout),
+			formatBytes(b.UploadBytes),
+			formatBytes(b.DownloadBytes),
+			formatBytes(b.TotalBytes),
+			b.Connections,
+		)
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(w, "\nTotal: %d bucket(s) | up=%s down=%s total=%s conns=%d\n",
+		len(resp.Buckets),
+		formatBytes(resp.Summary.UploadBytes),
+		formatBytes(resp.Summary.DownloadBytes),
+		formatBytes(resp.Summary.TotalBytes),
+		resp.Summary.Connections,
+	)
+	return err
+}
+
+func formatTrafficDeleted(w io.Writer, resp control.TrafficDeleteResponse) error {
+	_, err := fmt.Fprintf(w, "Deleted %d traffic bucket row(s).\n", resp.DeletedRows)
+	return err
+}
+
 func newTabWriter(w io.Writer) *tabwriter.Writer {
 	return tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 }
@@ -402,8 +509,11 @@ func formatBytes(n int64) string {
 		kib = 1024
 		mib = 1024 * kib
 		gib = 1024 * mib
+		tib = 1024 * gib
 	)
 	switch {
+	case n >= tib:
+		return fmt.Sprintf("%.2fTiB", float64(n)/tib)
 	case n >= gib:
 		return fmt.Sprintf("%.2fGiB", float64(n)/gib)
 	case n >= mib:

@@ -99,6 +99,8 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		return runRefresh(ctx, opts, subArgs, stdout, stderr)
 	case "conns", "connections", "conn":
 		return runConns(ctx, opts, subArgs, stdout, stderr)
+	case "traffic", "stats":
+		return runTraffic(ctx, opts, subArgs, stdout, stderr)
 	default:
 		printUsage(stderr)
 		return fmt.Errorf("unknown subcommand %q", sub)
@@ -396,6 +398,228 @@ func runConns(ctx context.Context, opts globalOpts, args []string, stdout, stder
 	return nil
 }
 
+func runTraffic(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) error {
+	action := "domains"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "domains", "domain", "top", "list", "ls":
+			action = "domains"
+			rest = args[1:]
+		case "history", "buckets", "bucket", "series":
+			action = "history"
+			rest = args[1:]
+		case "prune", "clear", "delete", "rm":
+			action = "prune"
+			rest = args[1:]
+		default:
+			return fmt.Errorf("unknown traffic subcommand %q (expected domains, history, or prune)", args[0])
+		}
+	}
+
+	now := time.Now()
+	switch action {
+	case "domains":
+		var sinceRaw, untilRaw, domain, suffix, outputKey, targetType, sortBy string
+		var mergeOutputs bool
+		var limit, offset int
+
+		fs := newSubFlagSet("traffic domains", stderr, &opts)
+		fs.StringVar(&sinceRaw, "since", "", "start time (e.g. 24h, 7d, today, 2026-12-01, RFC3339)")
+		fs.StringVar(&untilRaw, "until", "", "end time (exclusive; e.g. 2026-12-21, RFC3339)")
+		fs.StringVar(&domain, "domain", "", "filter by exact domain or IP")
+		fs.StringVar(&suffix, "suffix", "", "filter by domain suffix (e.g. google.com)")
+		fs.StringVar(&outputKey, "output", "", "filter by output key")
+		fs.StringVar(&targetType, "type", "all", "filter target type: all, domain, or ip")
+		fs.BoolVar(&mergeOutputs, "merge-outputs", false, "aggregate traffic across all outputs per domain")
+		fs.StringVar(&sortBy, "sort", "total", "sort by: total, download, upload, conns, last-seen, domain")
+		fs.IntVar(&limit, "limit", 50, "maximum number of rows to return (0 for all)")
+		fs.IntVar(&offset, "offset", 0, "pagination offset")
+
+		valueFlags := mergeSets(commonValueFlags, trafficDomainsValueFlags)
+		if err := fs.Parse(reorderFlags(rest, valueFlags)); err != nil {
+			return handleFlagErr(err)
+		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("traffic domains takes no positional arguments, got %v", fs.Args())
+		}
+		if limit < 0 {
+			return errors.New("--limit must be non-negative")
+		}
+		if offset < 0 {
+			return errors.New("--offset must be non-negative")
+		}
+		since, err := parseTimeFlag(sinceRaw, now)
+		if err != nil {
+			return fmt.Errorf("--since: %w", err)
+		}
+		until, err := parseTimeFlag(untilRaw, now)
+		if err != nil {
+			return fmt.Errorf("--until: %w", err)
+		}
+		client, err := newControlClient(opts, defaultReadTimeout)
+		if err != nil {
+			return err
+		}
+		resp, err := client.TrafficDomains(ctx, control.TrafficDomainsQuery{
+			Since:      since,
+			Until:      until,
+			Domain:     domain,
+			Suffix:     suffix,
+			OutputKey:  outputKey,
+			TargetType: targetType,
+			ByOutput:   !mergeOutputs,
+			Sort:       sortBy,
+			Limit:      limit,
+			Offset:     offset,
+		})
+		if err != nil {
+			return err
+		}
+		if opts.asJSON {
+			return writePrettyJSON(stdout, resp)
+		}
+		return formatTrafficDomains(stdout, resp)
+
+	case "history":
+		var sinceRaw, untilRaw, domain, suffix, outputKey, targetType, granularity string
+
+		fs := newSubFlagSet("traffic history", stderr, &opts)
+		fs.StringVar(&sinceRaw, "since", "", "start time (e.g. 24h, 7d, today, 2026-12-01, RFC3339)")
+		fs.StringVar(&untilRaw, "until", "", "end time (exclusive; e.g. 2026-12-21, RFC3339)")
+		fs.StringVar(&domain, "domain", "", "filter by exact domain or IP")
+		fs.StringVar(&suffix, "suffix", "", "filter by domain suffix")
+		fs.StringVar(&outputKey, "output", "", "filter by output key")
+		fs.StringVar(&targetType, "type", "all", "filter target type: all, domain, or ip")
+		fs.StringVar(&granularity, "granularity", "hour", "bucket granularity: hour or day")
+
+		valueFlags := mergeSets(commonValueFlags, trafficHistoryValueFlags)
+		if err := fs.Parse(reorderFlags(rest, valueFlags)); err != nil {
+			return handleFlagErr(err)
+		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("traffic history takes no positional arguments, got %v", fs.Args())
+		}
+		since, err := parseTimeFlag(sinceRaw, now)
+		if err != nil {
+			return fmt.Errorf("--since: %w", err)
+		}
+		until, err := parseTimeFlag(untilRaw, now)
+		if err != nil {
+			return fmt.Errorf("--until: %w", err)
+		}
+		tzOffset := 0
+		if strings.EqualFold(strings.TrimSpace(granularity), "day") {
+			_, tzOffset = now.Zone()
+		}
+		client, err := newControlClient(opts, defaultReadTimeout)
+		if err != nil {
+			return err
+		}
+		resp, err := client.TrafficBuckets(ctx, control.TrafficBucketsQuery{
+			Since:          since,
+			Until:          until,
+			Domain:         domain,
+			Suffix:         suffix,
+			OutputKey:      outputKey,
+			TargetType:     targetType,
+			Granularity:    granularity,
+			TZOffsetSecond: tzOffset,
+		})
+		if err != nil {
+			return err
+		}
+		if opts.asJSON {
+			return writePrettyJSON(stdout, resp)
+		}
+		return formatTrafficBuckets(stdout, resp)
+
+	case "prune":
+		var beforeRaw, domain, outputKey string
+		var deleteAll bool
+
+		fs := newSubFlagSet("traffic prune", stderr, &opts)
+		fs.StringVar(&beforeRaw, "before", "", "delete buckets older than time/duration (e.g. 30d, 2026-12-01, RFC3339)")
+		fs.StringVar(&domain, "domain", "", "delete records for exact domain or IP")
+		fs.StringVar(&outputKey, "output", "", "delete records for output key")
+		fs.BoolVar(&deleteAll, "all", false, "delete all stored traffic records")
+
+		valueFlags := mergeSets(commonValueFlags, trafficPruneValueFlags)
+		if err := fs.Parse(reorderFlags(rest, valueFlags)); err != nil {
+			return handleFlagErr(err)
+		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("traffic prune takes no positional arguments, got %v", fs.Args())
+		}
+		before, err := parseTimeFlag(beforeRaw, now)
+		if err != nil {
+			return fmt.Errorf("--before: %w", err)
+		}
+		filter := control.TrafficDeleteFilter{
+			Before:    before,
+			Domain:    domain,
+			OutputKey: outputKey,
+			All:       deleteAll,
+		}
+		if deleteAll && filter.HasFilter() {
+			return errors.New("traffic prune cannot combine --all with --before, --domain, or --output")
+		}
+		if !deleteAll && !filter.HasFilter() {
+			return errors.New("usage: proxy-selector-ctl traffic prune --all | [--before <dur|date>] [--domain <host>] [--output <key>]")
+		}
+		client, err := newControlClient(opts, defaultReadTimeout)
+		if err != nil {
+			return err
+		}
+		resp, err := client.DeleteTraffic(ctx, filter)
+		if err != nil {
+			return err
+		}
+		if opts.asJSON {
+			return writePrettyJSON(stdout, resp)
+		}
+		return formatTrafficDeleted(stdout, resp)
+	}
+	return nil
+}
+
+func parseTimeFlag(raw string, now time.Time) (*time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	lower := strings.ToLower(raw)
+	loc := now.Location()
+	switch lower {
+	case "today":
+		t := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+		return &t, nil
+	case "yesterday":
+		t := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, -1)
+		return &t, nil
+	}
+	if strings.HasSuffix(lower, "d") && len(lower) > 1 {
+		if days, err := strconv.Atoi(lower[:len(lower)-1]); err == nil && days > 0 {
+			t := now.Add(-time.Duration(days) * 24 * time.Hour)
+			return &t, nil
+		}
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+		t := now.Add(-d)
+		return &t, nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return &t, nil
+	}
+	if t, err := time.ParseInLocation("2006-01-02 15:04", raw, loc); err == nil {
+		return &t, nil
+	}
+	if t, err := time.ParseInLocation("2006-01-02", raw, loc); err == nil {
+		return &t, nil
+	}
+	return nil, fmt.Errorf("invalid time %q (use duration like 24h/7d, today/yesterday, YYYY-MM-DD, YYYY-MM-DD HH:MM, or RFC3339)", raw)
+}
+
 func newSubFlagSet(name string, stderr io.Writer, opts *globalOpts) *flag.FlagSet {
 	fs := flag.NewFlagSet("proxy-selector-ctl "+name, flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -429,6 +653,34 @@ var connFilterValueFlags = map[string]bool{
 	"node":      true,
 	"source-ip": true,
 	"domain":    true,
+}
+
+var trafficDomainsValueFlags = map[string]bool{
+	"since":  true,
+	"until":  true,
+	"domain": true,
+	"suffix": true,
+	"output": true,
+	"type":   true,
+	"sort":   true,
+	"limit":  true,
+	"offset": true,
+}
+
+var trafficHistoryValueFlags = map[string]bool{
+	"since":       true,
+	"until":       true,
+	"domain":      true,
+	"suffix":      true,
+	"output":      true,
+	"type":        true,
+	"granularity": true,
+}
+
+var trafficPruneValueFlags = map[string]bool{
+	"before": true,
+	"domain": true,
+	"output": true,
 }
 
 func mergeSets(a, b map[string]bool) map[string]bool {
@@ -500,10 +752,18 @@ Commands:
   refresh geodata [dataset]                        Trigger immediate geodata refresh (alias: geo)
   conns [list] [filters...]                        List active TCP/UDP connections (aliases: connections, conn)
   conns close <id...> | --all [filters...]         Force-close active connections
+  traffic [domains] [filters...]                   Show persisted per-domain/IP traffic usage (aliases: stats, top, list)
+  traffic history [--granularity hour|day] [...]   Show hourly or daily traffic usage time series (aliases: buckets, series)
+  traffic prune --all | [filters...]               Delete persisted traffic records (aliases: clear, delete)
   version                                          Print version and exit
   help                                             Show this help message
 
 Connection Filters:
   --protocol <tcp|udp>  --input <type>  --output <key>  --node <name>  --source-ip <ip>  --domain <host>
+
+Traffic Filters:
+  --since <24h|7d|today|YYYY-MM-DD|RFC3339>  --until <time>  --domain <host>  --suffix <domain>
+  --output <key>  --type <all|domain|ip>  --merge-outputs  --sort <total|download|upload|conns|last-seen|domain>
+  --limit <n>  --offset <n>  --granularity <hour|day>  --before <30d|YYYY-MM-DD|RFC3339>
 `)
 }

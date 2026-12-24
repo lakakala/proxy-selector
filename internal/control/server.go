@@ -73,6 +73,9 @@ func Listen(ctx context.Context, socketPath string, backend Backend) (*Server, e
 	mux.HandleFunc("GET /api/v1/connections", s.handleConnections)
 	mux.HandleFunc("DELETE /api/v1/connections/{id}", s.handleCloseConnection)
 	mux.HandleFunc("DELETE /api/v1/connections", s.handleCloseConnections)
+	mux.HandleFunc("GET /api/v1/traffic/domains", s.handleTrafficDomains)
+	mux.HandleFunc("GET /api/v1/traffic/buckets", s.handleTrafficBuckets)
+	mux.HandleFunc("DELETE /api/v1/traffic", s.handleDeleteTraffic)
 
 	s.httpServer = &http.Server{
 		Handler:           mux,
@@ -289,12 +292,162 @@ func (s *Server) handleCloseConnections(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, CloseConnectionsResponse{Closed: len(ids), IDs: ids})
 }
 
+func (s *Server) handleTrafficDomains(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	since, err := parseTimeParam(q.Get("since"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid since parameter: %w", err))
+		return
+	}
+	until, err := parseTimeParam(q.Get("until"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid until parameter: %w", err))
+		return
+	}
+	byOutput, err := parseBoolDefault(q.Get("by_output"), true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid by_output parameter: %w", err))
+		return
+	}
+	limit, err := parseIntDefault(q.Get("limit"), 50)
+	if err != nil || limit < 0 {
+		writeError(w, http.StatusBadRequest, errors.New("limit must be a non-negative integer"))
+		return
+	}
+	offset, err := parseIntDefault(q.Get("offset"), 0)
+	if err != nil || offset < 0 {
+		writeError(w, http.StatusBadRequest, errors.New("offset must be a non-negative integer"))
+		return
+	}
+
+	resp, err := s.backend.TrafficDomains(r.Context(), TrafficDomainsQuery{
+		Since:      since,
+		Until:      until,
+		Domain:     strings.TrimSpace(q.Get("domain")),
+		Suffix:     strings.TrimSpace(q.Get("suffix")),
+		OutputKey:  strings.TrimSpace(q.Get("output")),
+		TargetType: strings.TrimSpace(q.Get("target_type")),
+		ByOutput:   byOutput,
+		Sort:       strings.TrimSpace(q.Get("sort")),
+		Limit:      limit,
+		Offset:     offset,
+	})
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	if resp.Entries == nil {
+		resp.Entries = []DomainTrafficEntry{}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleTrafficBuckets(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	since, err := parseTimeParam(q.Get("since"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid since parameter: %w", err))
+		return
+	}
+	until, err := parseTimeParam(q.Get("until"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid until parameter: %w", err))
+		return
+	}
+	tzOffset, err := parseIntDefault(q.Get("tz_offset"), 0)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid tz_offset parameter: %w", err))
+		return
+	}
+
+	resp, err := s.backend.TrafficBuckets(r.Context(), TrafficBucketsQuery{
+		Since:          since,
+		Until:          until,
+		Domain:         strings.TrimSpace(q.Get("domain")),
+		Suffix:         strings.TrimSpace(q.Get("suffix")),
+		OutputKey:      strings.TrimSpace(q.Get("output")),
+		TargetType:     strings.TrimSpace(q.Get("target_type")),
+		Granularity:    strings.TrimSpace(q.Get("granularity")),
+		TZOffsetSecond: tzOffset,
+	})
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	if resp.Buckets == nil {
+		resp.Buckets = []TrafficBucketEntry{}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleDeleteTraffic(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	all, err := parseBoolParam(q.Get("all"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid all parameter: %w", err))
+		return
+	}
+	before, err := parseTimeParam(q.Get("before"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid before parameter: %w", err))
+		return
+	}
+	filter := TrafficDeleteFilter{
+		Before:    before,
+		Domain:    strings.TrimSpace(q.Get("domain")),
+		OutputKey: strings.TrimSpace(q.Get("output")),
+		All:       all,
+	}
+	if all && filter.HasFilter() {
+		writeError(w, http.StatusBadRequest, errors.New("all=true cannot be combined with before, domain, or output filters"))
+		return
+	}
+	if !all && !filter.HasFilter() {
+		writeError(w, http.StatusBadRequest, errors.New("specify all=true or at least one of before, domain, or output"))
+		return
+	}
+	resp, err := s.backend.DeleteTraffic(r.Context(), filter)
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func parseBoolParam(raw string) (bool, error) {
+	return parseBoolDefault(raw, false)
+}
+
+func parseBoolDefault(raw string, def bool) (bool, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return false, nil
+		return def, nil
 	}
 	return strconv.ParseBool(raw)
+}
+
+func parseIntDefault(raw string, def int) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return def, nil
+	}
+	return strconv.Atoi(raw)
+}
+
+func parseTimeParam(raw string) (*time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		u := ts.UTC()
+		return &u, nil
+	}
+	if ts, err := time.Parse("2006-01-02", raw); err == nil {
+		u := ts.UTC()
+		return &u, nil
+	}
+	return nil, fmt.Errorf("expected RFC3339 timestamp or YYYY-MM-DD, got %q", raw)
 }
 
 func writeBackendError(w http.ResponseWriter, err error) {
