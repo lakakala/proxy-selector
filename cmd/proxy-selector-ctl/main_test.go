@@ -242,6 +242,46 @@ func TestCLICommandsTextAndJSON(t *testing.T) {
 	}
 }
 
+func TestCLIStatusDisplaysInputStateAndError(t *testing.T) {
+	now := time.Now()
+	backend := &cliTestBackend{
+		status: control.StatusResponse{
+			Version:   "0.6.0",
+			PID:       100,
+			StartedAt: now,
+			Uptime:    "1s",
+			LogLevel:  "info",
+			LogFormat: "text",
+			Inputs: []control.InputStatus{
+				{Group: 0, Type: "mixed", Address: "127.0.0.1:7890"},
+				{Group: 0, Type: "frp_vmess", Address: "frp://frps.example.com:7000/vmess-10086->:10086", State: "running"},
+				{Group: 1, Type: "frp_vmess", Address: "frp://frps.example.com:7000/vmess-10087->:10087", State: "start error", Error: "port already used"},
+			},
+		},
+	}
+	sock := startTestControlServer(t, backend)
+
+	var stdout, stderr bytes.Buffer
+	if err := runCLI(t.Context(), []string{"-s", sock, "status"}, &stdout, &stderr); err != nil {
+		t.Fatalf("status error = %v", err)
+	}
+	out := stdout.String()
+	for _, want := range []string{"STATE", "ERROR", "frp_vmess", "running", "start error", "port already used"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("status output missing %q:\n%s", want, out)
+		}
+	}
+
+	stdout.Reset()
+	if err := runCLI(t.Context(), []string{"-s", sock, "status", "--json"}, &stdout, &stderr); err != nil {
+		t.Fatalf("status --json error = %v", err)
+	}
+	jsonOut := stdout.String()
+	if !strings.Contains(jsonOut, `"state": "running"`) || !strings.Contains(jsonOut, `"error": "port already used"`) {
+		t.Fatalf("unexpected status JSON:\n%s", jsonOut)
+	}
+}
+
 func TestParseTimeFlag(t *testing.T) {
 	loc := time.FixedZone("CST", 8*3600)
 	now := time.Date(2026, 12, 21, 15, 30, 0, 0, loc)

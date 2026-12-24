@@ -62,6 +62,8 @@ type InputStatus struct {
 	Group   int    `json:"group"`
 	Type    string `json:"type"`
 	Address string `json:"address"`
+	State   string `json:"state,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 type ProbeServerStatus struct {

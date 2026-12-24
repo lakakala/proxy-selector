@@ -6,6 +6,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"proxy-selector/internal/frpvmess"
 	"proxy-selector/internal/httpproxy"
 	"proxy-selector/internal/input"
 	"proxy-selector/internal/mixed"
@@ -48,6 +49,8 @@ func (file *inputFile) UnmarshalYAML(decode func(any) error) error {
 		file.entry, err = decodeInput(decode, mixed.DefaultConfig())
 	case "vmess":
 		file.entry, err = decodeInput(decode, vmessinput.DefaultConfig())
+	case "frp_vmess":
+		file.entry, err = decodeInput(decode, frpvmess.DefaultConfig())
 	case "tproxy":
 		file.entry, err = decodeInput(decode, tproxy.DefaultConfig())
 	case "tcp_forward":

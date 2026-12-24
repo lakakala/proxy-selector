@@ -16,6 +16,18 @@ type Endpoint interface {
 	Close() error
 }
 
+// Status describes the runtime connection state of an asynchronous input endpoint.
+type Status struct {
+	State string
+	Error string
+}
+
+// StatusReporter may be implemented by Endpoints that maintain external
+// connections (such as frp_vmess) to expose runtime health via the control plane.
+type StatusReporter interface {
+	Status() Status
+}
+
 type Options interface {
 	ListenAddress() string
 	Validate() error

@@ -65,10 +65,23 @@ VMess 的 `server_name` 用于 TLS 校验，默认取服务器主机名。WebSoc
 | `http` | HTTP/1.1 正向代理，HTTPS 通过 CONNECT 隧道转发 | `listen` 默认 `127.0.0.1:8080`，`read_header_timeout` 默认 `10s` |
 | `mixed` | 单端口自动识别 SOCKS5（TCP CONNECT / UDP ASSOCIATE）与 HTTP/HTTPS CONNECT | `listen` 默认 `127.0.0.1:7890`，`handshake_timeout` 默认 `30s`，`read_header_timeout` 默认 `10s`，`udp_idle_timeout` 默认 `2m` |
 | `vmess` | 纯 TCP VMess 服务端（支持 TCP、UDP 及 Mux/XUDP，不含 WS 与 TLS） | `listen` 默认 `127.0.0.1:10086`，`uuid` 必填，`alter_id` 默认 `0`，`handshake_timeout` 默认 `30s`，`udp_idle_timeout` 默认 `2m` |
+| `frp_vmess` | 内嵌 `frpc` TCP 穿透的纯 TCP VMess 服务端（通过远端 `frps` 暴露 `remote_port`，支持 TCP、UDP 及 Mux/XUDP） | `frp` 子块配置 `server`、`remote_port`（必填）及可选 `token`/`user`/`proxy_name`/`transport`/`transport.tls`；顶层 VMess 参数同 `vmess`。 [FRP VMess 示例](examples/frp_vmess.yaml) |
 | `tcp_forward` | 本地 TCP 端口转发至指定目标服务器端口（仅支持 TCP） | `listen` 与 `target` 均必填，格式为 `host:port`（`target` 支持域名、IPv4 和 IPv6，端口须为 `1-65535`）。 [TCP 端口转发示例](examples/tcp_forward.yaml) |
 | `tproxy` | Linux 透明 TCP 和 UDP | `network` 可选 `tcp` 或 `udp`，省略时同时监听。`udp_idle_timeout` 默认 `2m`。 |
 
 SOCKS5、HTTP 和 Mixed 可以逐入口配置 `listen`、`username` 和 `password`。HTTP 使用代理 Basic 认证，SOCKS5 使用用户名密码协商，Mixed 共用同一组凭据（用户名不能包含 `:`，且用户名和密码均不超过 255 字节）。对其他机器开放这些入口时建议填写用户名和密码。
+
+### FRP VMess 入口
+
+`frp_vmess` 适合部署在 NAT/内网环境下，通过内嵌 `frpc` 主动直连远端 `frps` 并在 `frps` 的 `remote_port` 上暴露 VMess 服务（进程内直接交接工作连接，无需监听本地端口，并保留外部客户端真实 `source_ip`）。完整示例见 [FRP VMess 示例](examples/frp_vmess.yaml)。
+
+- **`frp` 子块**：
+  - `server`（必填，`host:port`）与 `remote_port`（必填，`1-65535`）。
+  - `token`（可选）、`user`（可选）、`proxy_name`（可选，省略时默认为 `vmess-<remote_port>`）。同一配置文件中不允许指向同一 `frps` 的重复 `remote_port` 或重复有效代理名。
+  - `transport`（可选）：支持 `protocol`（默认 `tcp`，可选 `kcp`、`quic`、`websocket`、`wss`）、`tcp_mux`（默认 `true`）、`tcp_mux_keepalive_interval`、`pool_count`、`dial_server_timeout`、`dial_server_keepalive`、`heartbeat_interval`、`heartbeat_timeout`（超时与心跳字段均须为正整秒）、`use_encryption`、`use_compression`、`bandwidth_limit`（如 `500KB`、`2MB`）、`bandwidth_limit_mode`（`client` 或 `server`）。
+  - `transport.tls`（可选）：`enable`（默认 `true`）、`disable_custom_tls_first_byte`（默认 `true`）、`server_name`、`trusted_ca_file`、`cert_file`、`key_file`（相对路径以配置文件所在目录为基准）。
+- **VMess 参数**：顶层 `uuid`（必填）、`alter_id`（默认 `0`）、`handshake_timeout`（默认 `30s`）、`udp_idle_timeout`（默认 `2m`），与 `vmess` 入口一致。
+- **异步建连与状态观测**：`frp_vmess` 固定启用后台异步登录与断线自动重连（`login_fail_exit: false`），远端 `frps` 暂不可达不会阻塞其他入口启动或导致主进程退出；`frp` 日志统一桥接至 `slog`（`component=frp`），可通过 `proxy-selector-ctl status` 查看通道状态（`connecting` / `running` / 错误信息），通过 `proxy-selector-ctl conns` 查看 `frp_vmess(vmess)` 活跃连接。
 
 ### Linux TPROXY
 

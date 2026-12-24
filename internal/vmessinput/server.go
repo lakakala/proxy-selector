@@ -83,41 +83,155 @@ func clearHandshake(ctx context.Context) {
 	}
 }
 
-func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
-	userID, err := uuid.FromString(s.UUID)
-	if err != nil {
-		return errors.New("vmess.uuid must be a valid UUID")
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
+type EngineConfig struct {
+	UUID             string
+	AlterID          int
+	HandshakeTimeout time.Duration
+	UDPIdleTimeout   time.Duration
+}
 
+// Engine manages a single-user sing-vmess service capable of handling raw net.Conn
+// streams accepted from either a TCP listener or an in-process tunnel such as frp.
+type Engine struct {
+	ctx              context.Context
+	cancel           context.CancelFunc
+	router           forward.Router
+	handshakeTimeout time.Duration
+	handler          *vmessHandler
+	service          *vmess.Service[string]
+
+	mu          sync.Mutex
+	closed      bool
+	connections sync.WaitGroup
+	closeOnce   sync.Once
+	closeErr    error
+}
+
+func NewEngine(ctx context.Context, router forward.Router, cfg EngineConfig) (*Engine, error) {
+	userID, err := uuid.FromString(cfg.UUID)
+	if err != nil {
+		return nil, errors.New("vmess.uuid must be a valid UUID")
+	}
+	if cfg.AlterID < 0 || cfg.AlterID > 65535 {
+		return nil, errors.New("vmess.alter_id must be between 0 and 65535")
+	}
+	if cfg.HandshakeTimeout <= 0 {
+		return nil, errors.New("vmess.handshake_timeout must be positive")
+	}
+	if cfg.UDPIdleTimeout <= 0 {
+		return nil, errors.New("vmess.udp_idle_timeout must be positive")
+	}
+
+	engineCtx, cancel := context.WithCancel(ctx)
 	handler := &vmessHandler{
-		ctx:            ctx,
-		router:         s.Router,
-		udpIdleTimeout: s.UDPIdleTimeout,
+		ctx:            engineCtx,
+		router:         router,
+		udpIdleTimeout: cfg.UDPIdleTimeout,
 	}
 	service := vmess.NewService[string](handler)
-	if err := service.UpdateUsers([]string{"default"}, []string{userID.String()}, []int{s.AlterID}); err != nil {
+	if err := service.UpdateUsers([]string{"default"}, []string{userID.String()}, []int{cfg.AlterID}); err != nil {
 		cancel()
-		stop()
-		_ = listener.Close()
-		return fmt.Errorf("configure VMess server users: %w", err)
+		return nil, fmt.Errorf("configure VMess server users: %w", err)
 	}
 	if err := service.Start(); err != nil {
 		cancel()
-		stop()
-		_ = listener.Close()
-		return fmt.Errorf("start VMess server: %w", err)
+		return nil, fmt.Errorf("start VMess server: %w", err)
 	}
+	return &Engine{
+		ctx:              engineCtx,
+		cancel:           cancel,
+		router:           router,
+		handshakeTimeout: cfg.HandshakeTimeout,
+		handler:          handler,
+		service:          service,
+	}, nil
+}
 
-	var connections sync.WaitGroup
+func (e *Engine) admitConn() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.ctx.Err() != nil {
+		return false
+	}
+	e.connections.Add(1)
+	return true
+}
+
+// HandleConn synchronously serves one VMess client connection and closes it on return.
+func (e *Engine) HandleConn(conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	if !e.admitConn() {
+		_ = conn.Close()
+		return
+	}
+	e.serveAdmittedConn(conn)
+}
+
+// GoHandleConn admits conn synchronously and serves it on a new goroutine tracked by Close.
+func (e *Engine) GoHandleConn(conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	if !e.admitConn() {
+		_ = conn.Close()
+		return
+	}
+	go e.serveAdmittedConn(conn)
+}
+
+func (e *Engine) serveAdmittedConn(conn net.Conn) {
+	defer e.connections.Done()
+	defer conn.Close()
+	stopConn := context.AfterFunc(e.ctx, func() { _ = conn.Close() })
+	defer stopConn()
+
+	if err := conn.SetDeadline(time.Now().Add(e.handshakeTimeout)); err != nil {
+		return
+	}
+	var clearOnce sync.Once
+	connCtx := withClearHandshake(e.ctx, func() {
+		clearOnce.Do(func() { _ = conn.SetDeadline(time.Time{}) })
+	})
+	source := M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap()
+	err := e.service.NewConnection(connCtx, conn, source, nil)
+	if err != nil && !forward.IsLogged(err) && !errors.Is(err, io.EOF) && e.ctx.Err() == nil {
+		e.router.LogDebug("VMess request failed", forward.SourceFromSocksaddr(source), "vmess", "error", err)
+	}
+}
+
+// Close stops accepting new connections, closes active sessions, and waits for all handlers to finish.
+func (e *Engine) Close() error {
+	e.closeOnce.Do(func() {
+		e.mu.Lock()
+		e.closed = true
+		e.cancel()
+		e.mu.Unlock()
+
+		e.connections.Wait()
+		e.handler.wait()
+		e.closeErr = e.service.Close()
+	})
+	return e.closeErr
+}
+
+func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
+	engine, err := NewEngine(ctx, s.Router, EngineConfig{
+		UUID:             s.UUID,
+		AlterID:          s.AlterID,
+		HandshakeTimeout: s.HandshakeTimeout,
+		UDPIdleTimeout:   s.UDPIdleTimeout,
+	})
+	if err != nil {
+		_ = listener.Close()
+		return err
+	}
+	stop := context.AfterFunc(engine.ctx, func() { _ = listener.Close() })
 	defer func() {
-		cancel()
 		stop()
 		_ = listener.Close()
-		connections.Wait()
-		handler.wait()
-		_ = service.Close()
+		_ = engine.Close()
 	}()
 
 	for {
@@ -128,24 +242,7 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 			}
 			return fmt.Errorf("accept VMess connection: %w", err)
 		}
-		connections.Go(func() {
-			defer conn.Close()
-			stopConn := context.AfterFunc(ctx, func() { _ = conn.Close() })
-			defer stopConn()
-
-			if err := conn.SetDeadline(time.Now().Add(s.HandshakeTimeout)); err != nil {
-				return
-			}
-			var clearOnce sync.Once
-			connCtx := withClearHandshake(ctx, func() {
-				clearOnce.Do(func() { _ = conn.SetDeadline(time.Time{}) })
-			})
-			source := M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap()
-			err := service.NewConnection(connCtx, conn, source, nil)
-			if err != nil && !forward.IsLogged(err) && !errors.Is(err, io.EOF) && ctx.Err() == nil {
-				s.Router.LogDebug("VMess request failed", forward.SourceFromSocksaddr(source), "vmess", "error", err)
-			}
-		})
+		engine.GoHandleConn(conn)
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"proxy-selector/internal/frpinput"
+	"proxy-selector/internal/frpvmess"
 	"proxy-selector/internal/httpproxy"
 	"proxy-selector/internal/mixed"
 	"proxy-selector/internal/socks5"
@@ -375,6 +377,177 @@ inputs:
 	}
 }
 
+func TestFRPVMessInputOptions(t *testing.T) {
+	cfg, err := parseTestConfig([]byte(`
+outputs: [{key: main, type: direct}]
+input_groups:
+  - inputs:
+      - type: frp_vmess
+        options:
+          frp:
+            server: 'frps.example.com:7000'
+            remote_port: 10086
+          uuid: '00000000-0000-4000-8000-000000000001'
+      - type: frp_vmess
+        options:
+          frp:
+            server: 'frps.example.com:7000'
+            token: 'secret-token'
+            user: 'edge-a'
+            proxy_name: 'custom-vmess'
+            remote_port: 10087
+            transport:
+              protocol: quic
+              tcp_mux: false
+              tcp_mux_keepalive_interval: 25s
+              pool_count: 3
+              dial_server_timeout: 5s
+              dial_server_keepalive: 60s
+              heartbeat_interval: 20s
+              heartbeat_timeout: 60s
+              use_encryption: true
+              use_compression: true
+              bandwidth_limit: '2MB'
+              bandwidth_limit_mode: server
+              tls:
+                enable: true
+                server_name: 'frps.example.com'
+                cert_file: 'certs/client.crt'
+                key_file: 'certs/client.key'
+                trusted_ca_file: 'certs/ca.crt'
+                disable_custom_tls_first_byte: false
+          uuid: '00000000-0000-4000-8000-000000000002'
+          alter_id: 4
+          handshake_timeout: 20s
+          udp_idle_timeout: 90s
+    routers: [{type: all, output_key: main}]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := cfg.InputGroups[0].Inputs
+	if len(inputs) != 2 || inputs[0].Type != "frp_vmess" || inputs[1].Type != "frp_vmess" {
+		t.Fatalf("unexpected frp_vmess inputs: %+v", inputs)
+	}
+	def := inputs[0].Options.(frpvmess.Config)
+	if def.FRP.Server != "frps.example.com:7000" || def.FRP.RemotePort != 10086 ||
+		def.FRP.Transport.EffectiveProtocol() != "tcp" || !def.FRP.Transport.TCPMuxEnabled() ||
+		!def.FRP.Transport.TLS.Enabled() || !def.FRP.Transport.TLS.DisableCustomTLSFirstByteEnabled() ||
+		def.HandshakeTimeout != 30*time.Second || def.UDPIdleTimeout != 2*time.Minute {
+		t.Fatalf("unexpected frp_vmess defaults: %+v", def)
+	}
+	custom := inputs[1].Options.(frpvmess.Config)
+	if custom.FRP.Token != "secret-token" || custom.FRP.User != "edge-a" || custom.FRP.ProxyName != "custom-vmess" ||
+		custom.FRP.Transport.Protocol != "quic" || custom.FRP.Transport.TCPMuxEnabled() ||
+		custom.FRP.Transport.PoolCount != 3 || !custom.FRP.Transport.UseEncryption || !custom.FRP.Transport.UseCompression ||
+		custom.FRP.Transport.BandwidthLimit != "2MB" || custom.FRP.Transport.BandwidthLimitMode != "server" ||
+		custom.FRP.Transport.TLS.DisableCustomTLSFirstByteEnabled() || custom.AlterID != 4 {
+		t.Fatalf("unexpected frp_vmess custom options: %+v", custom)
+	}
+
+	// Legacy top-level inputs shorthand also accepts frp_vmess.
+	legacy, err := parseTestConfig([]byte(`
+outputs: [{type: direct}]
+inputs:
+  - type: frp_vmess
+    options:
+      frp: {server: '127.0.0.1:7000', remote_port: 10088}
+      uuid: '00000000-0000-4000-8000-000000000001'
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(legacy.InputGroups[0].Inputs) != 1 || legacy.InputGroups[0].Inputs[0].Type != "frp_vmess" {
+		t.Fatalf("unexpected legacy frp_vmess inputs: %+v", legacy.InputGroups[0].Inputs)
+	}
+
+	// Relative TLS paths are resolved relative to the config file directory by Load.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	raw := `
+data: ./data
+outputs: [{type: direct}]
+inputs:
+  - type: frp_vmess
+    options:
+      frp:
+        server: 'frps.example.com:7000'
+        remote_port: 10086
+        transport:
+          tls:
+            cert_file: 'certs/c.crt'
+            key_file: 'certs/c.key'
+            trusted_ca_file: 'certs/ca.crt'
+      uuid: '00000000-0000-4000-8000-000000000001'
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	loadedFRP := loaded.InputGroups[0].Inputs[0].Options.(frpvmess.Config).FRP
+	if loadedFRP.Transport.TLS.CertFile != filepath.Join(dir, "certs", "c.crt") ||
+		loadedFRP.Transport.TLS.KeyFile != filepath.Join(dir, "certs", "c.key") ||
+		loadedFRP.Transport.TLS.TrustedCAFile != filepath.Join(dir, "certs", "ca.crt") {
+		t.Fatalf("Load() did not resolve relative frp TLS paths: %+v", loadedFRP.Transport.TLS)
+	}
+
+	// Invalid schemas and cross-input duplicate checks.
+	invalid := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			"unknown top-level option",
+			"outputs: [{type: direct}]\ninputs: [{type: frp_vmess, options: {server: 'a:7000', uuid: '00000000-0000-4000-8000-000000000001'}}]\n",
+			"field server not found",
+		},
+		{
+			"unknown frp option",
+			"outputs: [{type: direct}]\ninputs: [{type: frp_vmess, options: {frp: {server: 'a:7000', remote_port: 10086, unknown_x: 1}, uuid: '00000000-0000-4000-8000-000000000001'}}]\n",
+			"field unknown_x not found",
+		},
+		{
+			"duplicate remote_port on normalized server",
+			`
+outputs: [{key: main, type: direct}]
+input_groups:
+  - inputs:
+      - {type: frp_vmess, options: {frp: {server: 'FRPS.Example.com:7000', proxy_name: p1, remote_port: 10086}, uuid: '00000000-0000-4000-8000-000000000001'}}
+    routers: [{type: all, output_key: main}]
+  - inputs:
+      - {type: frp_vmess, options: {frp: {server: 'frps.example.com:7000', proxy_name: p2, remote_port: 10086}, uuid: '00000000-0000-4000-8000-000000000001'}}
+    routers: [{type: all, output_key: main}]
+`,
+			"duplicate frp remote_port",
+		},
+		{
+			"duplicate full proxy_name on same server",
+			`
+outputs: [{key: main, type: direct}]
+input_groups:
+  - inputs:
+      - {type: frp_vmess, options: {frp: {server: 'frps.example.com:7000', user: u1, proxy_name: shared, remote_port: 10086}, uuid: '00000000-0000-4000-8000-000000000001'}}
+      - {type: frp_vmess, options: {frp: {server: 'frps.example.com:7000', user: u1, proxy_name: shared, remote_port: 10087}, uuid: '00000000-0000-4000-8000-000000000001'}}
+    routers: [{type: all, output_key: main}]
+`,
+			"duplicate frp proxy_name",
+		},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseTestConfig([]byte(tc.body))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Parse() = %v, want error containing %q", err, tc.want)
+			}
+		})
+	}
+	_ = frpinput.DefaultConfig()
+}
+
 func TestStrategyOptions(t *testing.T) {
 	for name, option := range map[string]string{
 		"sticky":         "ttl: 3m",
@@ -403,7 +576,7 @@ func TestExampleConfigs(t *testing.T) {
 		"failover": {"failover"}, "outputs": {"sticky"}, "inputs": {"lowest_latency", "round_robin"},
 		"mihomo": {"lowest_latency", "failover"}, "detour_lowest_latency": {"lowest_latency"},
 		"speedtest": {"highest_bandwidth", "lowest_latency"},
-		"tproxy": nil, "tcp_forward": nil, "detour": nil, "geodata": nil, "mixed_vmess": nil, "probe_server": nil,
+		"tproxy": nil, "tcp_forward": nil, "detour": nil, "geodata": nil, "mixed_vmess": nil, "frp_vmess": nil, "probe_server": nil,
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg, err := Load(filepath.Join("..", "..", "examples", name+".yaml"))

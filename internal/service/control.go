@@ -10,6 +10,7 @@ import (
 
 	"proxy-selector/internal/control"
 	"proxy-selector/internal/forward"
+	"proxy-selector/internal/input"
 	"proxy-selector/internal/traffic"
 )
 
@@ -19,11 +20,17 @@ func (s *Service) Status(_ context.Context) control.StatusResponse {
 	uptime := max(0, time.Since(s.startedAt))
 	inputs := make([]control.InputStatus, 0, len(s.inputs))
 	for _, entry := range s.inputs {
-		inputs = append(inputs, control.InputStatus{
+		item := control.InputStatus{
 			Group:   entry.group,
 			Type:    entry.protocol,
 			Address: entry.endpoint.Addr().String(),
-		})
+		}
+		if reporter, ok := entry.endpoint.(input.StatusReporter); ok {
+			st := reporter.Status()
+			item.State = st.State
+			item.Error = st.Error
+		}
+		inputs = append(inputs, item)
 	}
 	var probeSrv *control.ProbeServerStatus
 	if s.probeServer != nil {

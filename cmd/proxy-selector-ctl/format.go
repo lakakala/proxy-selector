@@ -36,9 +36,23 @@ func formatStatus(w io.Writer, s control.StatusResponse) error {
 	if len(s.Inputs) > 0 {
 		fmt.Fprintln(w, "\nInputs:")
 		tw := newTabWriter(w)
-		fmt.Fprintln(tw, "  GROUP\tTYPE\tADDRESS")
+		hasState := false
 		for _, in := range s.Inputs {
-			fmt.Fprintf(tw, "  %d\t%s\t%s\n", in.Group, in.Type, in.Address)
+			if in.State != "" || in.Error != "" {
+				hasState = true
+				break
+			}
+		}
+		if hasState {
+			fmt.Fprintln(tw, "  GROUP\tTYPE\tADDRESS\tSTATE\tERROR")
+			for _, in := range s.Inputs {
+				fmt.Fprintf(tw, "  %d\t%s\t%s\t%s\t%s\n", in.Group, in.Type, in.Address, fallback(in.State, "-"), fallback(in.Error, "-"))
+			}
+		} else {
+			fmt.Fprintln(tw, "  GROUP\tTYPE\tADDRESS")
+			for _, in := range s.Inputs {
+				fmt.Fprintf(tw, "  %d\t%s\t%s\n", in.Group, in.Type, in.Address)
+			}
 		}
 		if err := tw.Flush(); err != nil {
 			return err

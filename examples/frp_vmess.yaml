@@ -1,0 +1,54 @@
+# frp_vmess 入口示例：通过内嵌 frpc 将纯 TCP VMess 服务端暴露到远端 frps。
+# 部署前请替换 frps 地址、token、订阅链接和 VMess UUID。
+data: ./data
+
+outputs:
+  - key: local
+    type: direct
+  - key: main
+    type: url
+    options:
+      url: "https://subscription.example.com/list"
+      refresh: 6h
+
+input_groups:
+  - inputs:
+      - type: mixed
+        options:
+          listen: "127.0.0.1:7890"
+      - type: frp_vmess
+        options:
+          frp:
+            server: "frps.example.com:7000"
+            token: "replace-with-frps-token"
+            # user: "edge-a"
+            # proxy_name: "vmess-main" # 省略时默认为 vmess-<remote_port>
+            remote_port: 10086
+            transport:
+              protocol: tcp # tcp | kcp | quic | websocket | wss
+              tcp_mux: true
+              pool_count: 1
+              use_encryption: false
+              use_compression: false
+              # bandwidth_limit: "10MB"
+              # bandwidth_limit_mode: "client"
+              # dial_server_timeout: 10s
+              # heartbeat_interval: 30s
+              # heartbeat_timeout: 90s
+              tls:
+                enable: true
+                disable_custom_tls_first_byte: true
+                # server_name: "frps.example.com"
+                # trusted_ca_file: "./ca.crt"
+                # cert_file: "./client.crt"
+                # key_file: "./client.key"
+          uuid: "00000000-0000-4000-8000-000000000001"
+          alter_id: 0
+          handshake_timeout: 30s
+          udp_idle_timeout: 2m
+    routers:
+      - type: cidr
+        options: {cidrs: ["192.168.0.0/16", "10.0.0.0/8"], no_resolve: true}
+        output_key: local
+      - type: all
+        output_key: main

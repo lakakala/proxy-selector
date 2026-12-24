@@ -13,6 +13,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"proxy-selector/internal/frpinput"
 	"proxy-selector/internal/geodata"
 	"proxy-selector/internal/speedtest"
 	"proxy-selector/internal/subscription"
@@ -71,6 +72,22 @@ func Load(path string) (Config, error) {
 		config.TrafficStats.Database, err = filepath.Abs(filepath.Join(filepath.Dir(path), config.TrafficStats.Database))
 		if err != nil {
 			return Config{}, fmt.Errorf("resolve traffic_stats database: %w", err)
+		}
+	}
+	baseDir := filepath.Dir(path)
+	for gi := range config.InputGroups {
+		for ii := range config.InputGroups[gi].Inputs {
+			entry := &config.InputGroups[gi].Inputs[ii]
+			provider, ok := entry.Options.(frpinput.ConfigProvider)
+			if !ok {
+				continue
+			}
+			frpCfg, _ := provider.FRPConfig()
+			resolved, err := frpCfg.ResolvePaths(baseDir)
+			if err != nil {
+				return Config{}, fmt.Errorf("input_groups[%d].inputs[%d]: %w", gi, ii, err)
+			}
+			entry.Options = provider.WithFRPConfig(resolved)
 		}
 	}
 	return config, nil
@@ -226,8 +243,51 @@ func Parse(body []byte) (Config, error) {
 		}
 		cfg.InputGroups = []InputGroup{group}
 	}
+	if err := validateFRPInputConflicts(cfg.InputGroups); err != nil {
+		return Config{}, err
+	}
 	if err := cfg.Geodata.Validate(cfg.GeoRequirements); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func validateFRPInputConflicts(groups []InputGroup) error {
+	type portKey struct {
+		server     string
+		remotePort int
+	}
+	type nameKey struct {
+		server    string
+		proxyName string
+	}
+	seenPorts := make(map[portKey]string)
+	seenNames := make(map[nameKey]string)
+	for gi, group := range groups {
+		for ii, entry := range group.Inputs {
+			provider, ok := entry.Options.(frpinput.ConfigProvider)
+			if !ok {
+				continue
+			}
+			frpCfg, prefix := provider.FRPConfig()
+			server, err := frpCfg.NormalizedServer()
+			if err != nil {
+				return fmt.Errorf("input_groups[%d].inputs[%d]: %w", gi, ii, err)
+			}
+			loc := fmt.Sprintf("input_groups[%d].inputs[%d]", gi, ii)
+			pk := portKey{server: server, remotePort: frpCfg.RemotePort}
+			if prev, dup := seenPorts[pk]; dup {
+				return fmt.Errorf("%s: duplicate frp remote_port %d on server %s (already used by %s)", loc, frpCfg.RemotePort, server, prev)
+			}
+			seenPorts[pk] = loc
+
+			fullName := frpCfg.FullProxyName(prefix)
+			nk := nameKey{server: server, proxyName: fullName}
+			if prev, dup := seenNames[nk]; dup {
+				return fmt.Errorf("%s: duplicate frp proxy_name %q on server %s (already used by %s)", loc, fullName, server, prev)
+			}
+			seenNames[nk] = loc
+		}
+	}
+	return nil
 }
